@@ -1102,7 +1102,7 @@ func (cli *CLI) runWeb(cmd *cobra.Command, args []string) error {
 	}
 
 	logger := cli.initLogging(debug)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	logger.Info().

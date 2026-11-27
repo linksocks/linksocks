@@ -174,6 +174,7 @@ linksocks client -t my_token -u ws://localhost:8765 --direct-mode auto
 | `LINKSOCKS_UPSTREAM_PROXY` | `--upstream-proxy` |
 | `LINKSOCKS_ECH` | `--ech` |
 | `LINKSOCKS_ECH_CONFIG` | `--ech-config` |
+| `LINKSOCKS_FASTOPEN` | `--fast-open` |
 
 ### Encrypted Client Hello
 
@@ -182,11 +183,8 @@ linksocks client -t my_token -u ws://localhost:8765 --direct-mode auto
 使用当前启用的网络适配器所配置的 DNS 服务器。客户端不会查询公共 DNS 服务或中继 HTTP
 接口来获取 ECH 配置。
 
-找不到 ECH 配置时，首次连接使用 Chromium 133 的 ClientHello 配置，SNI 仍是明文中继域名，
-ALPN 使用 WebSocket 所需的 HTTP/1.1，因此这时不会隐藏域名。如果 DNS 服务商已经发布 ECH
-配置，但系统解析器没有返回它，可用 `--ech-config` 指定当前配置。`--ech off` 会关闭 ECH，
-并使用标准 Go ClientHello。
-| `LINKSOCKS_FASTOPEN` | `--fast-open` |
+找不到 ECH 配置时，连接不使用 ECH，中继域名仍然可见。如果 DNS 服务商已经发布 ECH 配置，
+但系统解析器没有返回它，可用 `--ech-config` 指定当前配置。`--ech off` 会关闭 ECH。
 
 ## 上游代理 URL 格式
 

@@ -78,8 +78,8 @@ var (
 	// systemDNSPasses bounds how many times the walk restarts from the
 	// original name, catching a rotation that puts the record back in view.
 	systemDNSPasses = 2
-	// DNS discovery must not hold up the browser-style connection when the
-	// system resolver has no ECH record.
+	// DNS discovery must not hold up the connection when the system resolver
+	// has no ECH record.
 	systemDNSBudget = 2 * time.Second
 	discoveryBudget = 2 * time.Second
 	// dnsQueryTimeout bounds a single query.
@@ -248,17 +248,18 @@ func queryHTTPSName(ctx context.Context, servers []string, host string) ([]byte,
 				return nil, 0, answered, targets
 			}
 			reply, _, err := client.ExchangeContext(ctx, message, server)
-			if err == nil && reply != nil && reply.Rcode == dns.RcodeSuccess {
-				response = reply
-				break
-			}
 			// A truncated answer means the resolver wants TCP.
 			if reply != nil && reply.Truncated {
 				tcpClient := &dns.Client{Net: "tcp", Timeout: dnsQueryTimeout}
-				if reply, _, err := tcpClient.ExchangeContext(ctx, message, server); err == nil && reply != nil {
+				if reply, _, err := tcpClient.ExchangeContext(ctx, message, server); err == nil && reply != nil && !reply.Truncated && reply.Rcode == dns.RcodeSuccess {
 					response = reply
 					break
 				}
+				continue
+			}
+			if err == nil && reply != nil && reply.Rcode == dns.RcodeSuccess {
+				response = reply
+				break
 			}
 		}
 		if response == nil {

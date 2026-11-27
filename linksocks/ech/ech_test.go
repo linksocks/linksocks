@@ -162,6 +162,45 @@ func TestSystemDNSFollowsCNAMEChain(t *testing.T) {
 	}
 }
 
+func TestSystemDNSRetriesTruncatedAnswerOverTCP(t *testing.T) {
+	packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", packetConn.LocalAddr().String())
+	if err != nil {
+		packetConn.Close()
+		t.Fatal(err)
+	}
+	udp := &dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		reply := new(dns.Msg)
+		reply.SetReply(req)
+		reply.Truncated = true
+		_ = w.WriteMsg(reply)
+	})}
+	tcp := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		reply := new(dns.Msg)
+		reply.SetReply(req)
+		record, err := dns.NewRR(`relay.example.com. 60 IN HTTPS 1 . ech="` + cloudflareECHConfig + `"`)
+		if err == nil {
+			reply.Answer = []dns.RR{record}
+		}
+		_ = w.WriteMsg(reply)
+	})}
+	go func() { _ = udp.ActivateAndServe() }()
+	go func() { _ = tcp.ActivateAndServe() }()
+	t.Cleanup(func() { _ = udp.Shutdown(); _ = tcp.Shutdown() })
+
+	list, _, answered, _ := queryHTTPSName(context.Background(), []string{packetConn.LocalAddr().String()}, "relay.example.com.")
+	want, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !answered || string(list) != string(want) {
+		t.Fatalf("truncated response: answered=%v, config bytes=%d, want %d", answered, len(list), len(want))
+	}
+}
+
 func TestDNSServersUsesOnlyOperatingSystemResolvers(t *testing.T) {
 	want := []string{"192.0.2.53:53", "2001:db8::53:53"}
 	stubDNSServers(t, want)

@@ -1,11 +1,14 @@
 package linksocks
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/linksocks/linksocks/linksocks/zone"
@@ -38,7 +41,18 @@ func (cli *CLI) Execute() error {
 	// Disable cobra's default error handling
 	cli.rootCmd.SilenceErrors = true
 	cli.applyEnvModeAlias()
-	return cli.rootCmd.Execute()
+	parent := cli.rootCmd.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err := cli.rootCmd.ExecuteContext(ctx)
+	if ctx.Err() != nil && parent.Err() == nil {
+		fmt.Fprintln(cli.rootCmd.ErrOrStderr(), "Stopped.")
+		return nil
+	}
+	return err
 }
 
 // initCommands initializes all CLI commands and flags
@@ -585,7 +599,6 @@ func (cli *CLI) runClient(cmd *cobra.Command, args []string) error {
 	defer client.Close()
 
 	if err := client.WaitReady(cmd.Context(), 0); err != nil {
-		logger.Fatal().Msgf("Exit due to error: %s", err.Error())
 		return err
 	}
 

@@ -1,11 +1,160 @@
 package linksocks
 
 import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
+	"github.com/rs/zerolog"
 	"github.com/spf13/cobra"
 )
+
+func TestCLIInterruptDuringConnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal does not send Ctrl+C on Windows")
+	}
+	if addr := os.Getenv("LINKSOCKS_TEST_INTERRUPT_ADDR"); addr != "" {
+		cli := NewCLI()
+		cli.rootCmd.SetArgs([]string{"provider", "--url", "wss://" + addr, "--ech", "off"})
+		if err := cli.Execute(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCLIInterruptDuringConnect$")
+	cmd.Env = append(os.Environ(), "LINKSOCKS_TEST_INTERRUPT_ADDR="+listener.Addr().String())
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	select {
+	case conn := <-accepted:
+		defer conn.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not start TLS connection")
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil || !strings.Contains(output.String(), "Stopped") {
+			t.Fatalf("interrupt exit = %v, output = %q", err, output.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not stop after interrupt")
+	}
+}
+
+func TestCLIInterruptAfterConnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal does not send Ctrl+C on Windows")
+	}
+	if relay := os.Getenv("LINKSOCKS_TEST_CONNECTED_URL"); relay != "" {
+		cli := NewCLI()
+		cli.rootCmd.SetArgs([]string{"provider", "--url", relay, "--direct-mode", "relay-only"})
+		if err := cli.Execute(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		ws := NewWSConn(conn, "test", zerolog.Nop())
+		defer ws.Close()
+		ws.SetProtocolVersion(ProtocolVersionV2)
+		if err := ws.WriteMessage(AuthResponseMessage{Success: true}); err != nil {
+			return
+		}
+		for {
+			if _, _, err := ws.ReadMessageWithVersion(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCLIInterruptAfterConnect$")
+	cmd.Env = append(os.Environ(), "LINKSOCKS_TEST_CONNECTED_URL="+server.URL)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	ready := make(chan struct{})
+	readDone := make(chan struct{})
+	var output bytes.Buffer
+	go func() {
+		defer close(readDone)
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			fmt.Fprintln(&output, line)
+			if strings.Contains(line, "Authentication successful") {
+				select {
+				case <-ready:
+				default:
+					close(ready)
+				}
+			}
+		}
+	}()
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not connect")
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		<-readDone
+		if err != nil || !strings.Contains(output.String(), "Client stopped") || !strings.Contains(stderr.String(), "Stopped.") {
+			t.Fatalf("interrupt exit = %v, stdout = %q, stderr = %q", err, output.String(), stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("connected client did not stop after interrupt")
+	}
+}
 
 func newTestCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "test"}

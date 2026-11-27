@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 
@@ -26,12 +25,6 @@ type relayDialOptions struct {
 	// echOverride replaces the discovered ECH config list; the dial layer sets
 	// it when a server hands out retry configs, and tests use it directly.
 	echOverride []byte
-	// chromeTLS selects Chromium's Chrome 133 ClientHello profile when no real
-	// ECH config is available, keeping ALPN on HTTP/1.1 for WebSocket upgrades.
-	chromeTLS bool
-	// echHint is set by the dial layer when a connection failed without ECH,
-	// so callers can report the likely cause once.
-	echHint *string
 	// NoEnvProxy ignores proxy settings from the environment.
 	NoEnvProxy bool
 	Logger     zerolog.Logger
@@ -51,39 +44,27 @@ func newRelayDialer(ctx context.Context, rawURL string, opt relayDialOptions) (*
 		ReadBufferSize:   websocket.DefaultDialer.ReadBufferSize,
 		WriteBufferSize:  websocket.DefaultDialer.WriteBufferSize,
 	}
-	var proxy func(*http.Request) (*url.URL, error)
 	if !opt.NoEnvProxy {
-		proxy = http.ProxyFromEnvironment
-		dialer.Proxy = proxy
+		dialer.Proxy = http.ProxyFromEnvironment
 	}
 
 	switch parsed.Scheme {
 	case "wss", "https":
-		if opt.chromeTLS {
-			// The browser-style retry needs to control the ClientHello itself.
-			// Its dialer handles environment proxies before wrapping the target
-			// connection in uTLS; Gorilla must not add a second proxy layer.
-			dialer.Proxy = nil
-			dialer.NetDialTLSContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-				return dialChromeTLS(dialCtx, network, addr, parsed.Hostname(), rawURL, opt.Insecure, proxy)
-			}
-		} else {
-			echMode := opt.ECHMode
-			if echMode == "" {
-				echMode = ECHAuto
-			}
-			override := opt.echOverride
-			if override == nil {
-				override = opt.ECHConfig
-			}
-			dialer.TLSClientConfig = ech.Config(ctx, ech.Request{
-				Host:     parsed.Hostname(),
-				Insecure: opt.Insecure,
-				Mode:     echMode,
-				Pinned:   override,
-				Logger:   opt.Logger,
-			})
+		echMode := opt.ECHMode
+		if echMode == "" {
+			echMode = ECHAuto
 		}
+		override := opt.echOverride
+		if override == nil {
+			override = opt.ECHConfig
+		}
+		dialer.TLSClientConfig = ech.Config(ctx, ech.Request{
+			Host:     parsed.Hostname(),
+			Insecure: opt.Insecure,
+			Mode:     echMode,
+			Pinned:   override,
+			Logger:   opt.Logger,
+		})
 	case "ws", "http":
 		if opt.Insecure {
 			dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
@@ -111,27 +92,9 @@ func dialRelayWebSocket(ctx context.Context, rawURL string, opt relayDialOptions
 		if err != nil {
 			return nil, err
 		}
-		offered := ech.Offered(dialer.TLSClientConfig)
-		if !opt.chromeTLS && opt.ECHMode != ECHOff && !offered && relayURLUsesTLS(currentURL) {
-			opt.chromeTLS = true
-			opt.Logger.Info().Str("url", currentURL).Msg("No ECH config found; using the Chromium 133 ClientHello profile")
-			dialer, err = newRelayDialer(ctx, currentURL, opt)
-			if err != nil {
-				return nil, err
-			}
-		}
 		conn, resp, err := dialer.DialContext(ctx, currentURL, nil)
 		if err == nil {
 			return conn, nil
-		}
-		if opt.ECHMode != ECHOff && ech.ResetSuspected(err) {
-			if opt.chromeTLS {
-				message := fmt.Sprintf("connection to %s was reset before the TLS handshake finished with the Chromium 133 ClientHello profile", currentURL)
-				if opt.echHint != nil {
-					*opt.echHint = message
-				}
-				opt.Logger.Warn().Err(err).Str("url", currentURL).Msg(message)
-			}
 		}
 		// gorilla replaces the body with an in-memory reader on a failed
 		// handshake, so closing it here is always safe.
@@ -198,9 +161,4 @@ func dialRelayWebSocket(ctx context.Context, rawURL string, opt relayDialOptions
 		currentURL = next.String()
 	}
 	return nil, fmt.Errorf("too many redirects (maximum %d)", MaxRedirects)
-}
-
-func relayURLUsesTLS(rawURL string) bool {
-	parsed, err := url.Parse(rawURL)
-	return err == nil && (parsed.Scheme == "wss" || parsed.Scheme == "https")
 }

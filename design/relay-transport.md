@@ -20,19 +20,8 @@ offers **Encrypted Client Hello** by default (`--ech auto`):
    retry configs when it offered any, otherwise with a plain ClientHello. A
    privacy feature must never cost connectivity, and a stale config must never
    make a relay unreachable.
-4. If no ECH config was found, the first TLS connection uses uTLS's Chromium
-   133 ClientHello profile. That profile includes GREASE ECH while retaining
-   the real relay hostname as SNI; ECH is not negotiated and the hostname is
-   not hidden. ALPN is limited to `http/1.1` because the WebSocket Upgrade uses
-   HTTP/1.1. This is the default browser-compatible handshake when real ECH is
-   unavailable, not an ECH bootstrap or a general guarantee against SNI
-   filtering. `--ech off` keeps the standard Go ClientHello.
-
-   The supplied Chrome 133 trace reported `sni=plaintext` and
-   `kex=X25519MLKEM768`. Those fields do not reveal whether Chrome sent GREASE
-    ECH, but the Chromium 133 profile includes GREASE ECH
-   and that key share. LinkSocks offers only HTTP/1.1 ALPN to keep WebSocket
-   transport compatible with the relay.
+4. If no ECH config was found, the client uses standard Go TLS without ECH.
+   The relay hostname remains visible as SNI. `--ech off` disables ECH.
 
 Verified against the public relay (2026-11-09):
 

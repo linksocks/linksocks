@@ -8,11 +8,11 @@ go 1.25.0
 // them out of resolution. Go reads retractions from the highest version only,
 // which is why they live in this cleanup release.
 retract (
-	v1.11.0 // superseded by v1.14.0 before release
-	v1.11.1 // accidentally tagged
-	v1.12.0 // accidentally tagged
-	v1.13.0 // accidentally tagged
 	v1.13.1 // accidentally tagged
+	v1.13.0 // accidentally tagged
+	v1.12.0 // accidentally tagged
+	v1.11.1 // accidentally tagged
+	v1.11.0 // superseded by v1.14.0 before release
 )
 
 require (
@@ -22,7 +22,6 @@ require (
 	github.com/huin/goupnp v1.3.0
 	github.com/miekg/dns v1.1.73
 	github.com/quic-go/quic-go v0.59.1
-	github.com/refraction-networking/utls v1.8.2
 	github.com/rs/zerolog v1.33.0
 	github.com/spf13/cobra v1.8.1
 	github.com/spf13/pflag v1.0.5
@@ -33,10 +32,8 @@ require (
 )
 
 require (
-	github.com/andybalholm/brotli v1.0.6 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/klauspost/compress v1.17.4 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/mattn/go-colorable v0.1.13 // indirect
 	github.com/mattn/go-isatty v0.0.19 // indirect

@@ -1,6 +1,7 @@
 package linksocks
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,7 +17,6 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/linksocks/linksocks/internal/echtest"
-	utls "github.com/refraction-networking/utls"
 	"github.com/rs/zerolog"
 )
 
@@ -135,21 +134,19 @@ func TestWebSocketDialECHAutoSkipsPlainWebSocket(t *testing.T) {
 	}
 }
 
-// sniffedClientHello records the fields relevant to the browser-compatible retry.
+// sniffedClientHello records fields sent in a TLS handshake.
 type sniffedClientHello struct {
 	ech   bool
 	sni   string
 	alpns []string
 }
 
-// resettingClientHelloListener only lets a Chrome GREASE-ECH ClientHello
-// continue to the local TLS/WebSocket server.
-type resettingClientHelloListener struct {
+type recordingClientHelloListener struct {
 	net.Listener
 	seen chan sniffedClientHello
 }
 
-func (l *resettingClientHelloListener) Accept() (net.Conn, error) {
+func (l *recordingClientHelloListener) Accept() (net.Conn, error) {
 	for {
 		conn, err := l.Listener.Accept()
 		if err != nil {
@@ -169,10 +166,6 @@ func (l *resettingClientHelloListener) Accept() (net.Conn, error) {
 		_ = conn.SetReadDeadline(time.Time{})
 		hello := parseClientHello(payload)
 		l.seen <- hello
-		if !hello.ech {
-			_ = conn.Close()
-			continue
-		}
 		return &prefixedConn{Conn: conn, prefix: append(header, payload...)}, nil
 	}
 }
@@ -263,104 +256,7 @@ func parseClientHello(payload []byte) sniffedClientHello {
 	return result
 }
 
-func TestChromeWebSocketClientHelloProfile(t *testing.T) {
-	spec, err := chromeWebSocketClientHelloSpec()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var greaseECH, pqKeyShare, http1ALPN bool
-	for _, ext := range spec.Extensions {
-		switch value := ext.(type) {
-		case *utls.GREASEEncryptedClientHelloExtension:
-			greaseECH = true
-		case *utls.KeyShareExtension:
-			for _, share := range value.KeyShares {
-				if share.Group == utls.X25519MLKEM768 {
-					pqKeyShare = true
-				}
-			}
-		case *utls.ALPNExtension:
-			http1ALPN = len(value.AlpnProtocols) == 1 && value.AlpnProtocols[0] == "http/1.1"
-		}
-	}
-	if !greaseECH || !pqKeyShare || !http1ALPN {
-		t.Fatalf("Chrome profile fields: greaseECH=%v pqKeyShare=%v http1ALPN=%v", greaseECH, pqKeyShare, http1ALPN)
-	}
-}
-
-func TestDialChromeTLSUsesHTTPConnectProxy(t *testing.T) {
-	upgraded := make(chan bool, 1)
-	target := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		_, err := (&websocket.Upgrader{}).Upgrade(response, request, nil)
-		upgraded <- err == nil
-	}))
-	defer target.Close()
-	targetPort := target.Listener.Addr().(*net.TCPAddr).Port
-	targetAddr := target.Listener.Addr().String()
-
-	proxyServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodConnect {
-			http.Error(response, "CONNECT required", http.StatusMethodNotAllowed)
-			return
-		}
-		clientConn, buffered, err := response.(http.Hijacker).Hijack()
-		if err != nil {
-			return
-		}
-		upstream, err := net.Dial("tcp", targetAddr)
-		if err != nil {
-			_ = clientConn.Close()
-			return
-		}
-		_, _ = fmt.Fprint(buffered, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		if err := buffered.Flush(); err != nil {
-			_ = clientConn.Close()
-			_ = upstream.Close()
-			return
-		}
-		go func() {
-			_, _ = io.Copy(upstream, buffered)
-			_ = upstream.Close()
-		}()
-		go func() {
-			_, _ = io.Copy(clientConn, upstream)
-			_ = clientConn.Close()
-		}()
-	}))
-	defer proxyServer.Close()
-	proxyURL, err := url.Parse(proxyServer.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := dialChromeTLS(ctx, "tcp", net.JoinHostPort("localhost", strconv.Itoa(targetPort)), "localhost",
-		"wss://localhost:"+strconv.Itoa(targetPort)+"/socket", true,
-		func(*http.Request) (*url.URL, error) { return proxyURL, nil })
-	if err != nil {
-		t.Fatalf("Chrome TLS handshake through HTTP CONNECT proxy: %v", err)
-	}
-	if got := conn.(*utls.UConn).ConnectionState().NegotiatedProtocol; got != "http/1.1" {
-		t.Fatalf("negotiated ALPN = %q, want http/1.1", got)
-	}
-	defer conn.Close()
-	if _, err := fmt.Fprint(conn, "GET /socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"); err != nil {
-		t.Fatalf("write WebSocket request through proxy: %v", err)
-	}
-	select {
-	case ok := <-upgraded:
-		if !ok {
-			t.Fatal("proxied server did not accept the WebSocket Upgrade")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("proxied WebSocket Upgrade was not received")
-	}
-}
-
-// Without an ECH config, the first ClientHello uses Chrome 133's GREASE-ECH
-// fingerprint and completes the HTTP/1.1 WebSocket Upgrade.
-func TestWebSocketDialUsesChromeClientHelloWhenECHUnavailable(t *testing.T) {
+func TestWebSocketDialUsesStandardTLSWhenECHUnavailable(t *testing.T) {
 	upgraded := make(chan bool, 1)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(response, request, nil)
@@ -370,11 +266,12 @@ func TestWebSocketDialUsesChromeClientHelloWhenECHUnavailable(t *testing.T) {
 		upgraded <- err == nil
 	}))
 	seen := make(chan sniffedClientHello, 4)
-	server.Listener = &resettingClientHelloListener{Listener: server.Listener, seen: seen}
+	server.Listener = &recordingClientHelloListener{Listener: server.Listener, seen: seen}
 	server.StartTLS()
 	defer server.Close()
 
 	port := server.Listener.Addr().(*net.TCPAddr).Port
+	var logs bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, err := dialRelayWebSocket(ctx, fmt.Sprintf("wss://localhost:%d/socket", port), relayDialOptions{
@@ -382,10 +279,10 @@ func TestWebSocketDialUsesChromeClientHelloWhenECHUnavailable(t *testing.T) {
 		ECHMode:     ECHAuto,
 		echOverride: []byte{},
 		NoEnvProxy:  true,
-		Logger:      zerolog.Nop(),
+		Logger:      zerolog.New(&logs).Level(zerolog.InfoLevel),
 	})
 	if err != nil {
-		t.Fatalf("dial with default Chromium ClientHello: %v", err)
+		t.Fatalf("dial without ECH config: %v", err)
 	}
 	defer conn.Close()
 
@@ -400,11 +297,11 @@ func TestWebSocketDialUsesChromeClientHelloWhenECHUnavailable(t *testing.T) {
 		}
 	}
 	first := readHello(1)
-	if !first.ech || first.sni != "localhost" {
-		t.Fatalf("first ClientHello = %+v, want GREASE ECH and plaintext localhost SNI", first)
+	if first.ech || first.sni != "localhost" {
+		t.Fatalf("first ClientHello = %+v, want standard TLS without ECH and localhost SNI", first)
 	}
-	if len(first.alpns) != 1 || first.alpns[0] != "http/1.1" {
-		t.Fatalf("ALPNs = %v, want only http/1.1", first.alpns)
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected info log without ECH config: %s", logs.String())
 	}
 	select {
 	case ok := <-upgraded:
@@ -416,7 +313,80 @@ func TestWebSocketDialUsesChromeClientHelloWhenECHUnavailable(t *testing.T) {
 	}
 }
 
-func TestWebSocketDialUsesOneChromeHelloWhenECHUnavailable(t *testing.T) {
+func TestWebSocketDialStandardTLSThroughHTTPProxy(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(response, request, nil)
+		if err == nil {
+			conn.Close()
+		}
+	}))
+	defer target.Close()
+
+	proxyRequests := make(chan string, 1)
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		proxyRequests <- request.Method
+		if request.Method != http.MethodConnect {
+			http.Error(response, "CONNECT required", http.StatusMethodNotAllowed)
+			return
+		}
+		upstream, err := net.Dial("tcp", target.Listener.Addr().String())
+		if err != nil {
+			http.Error(response, "upstream unavailable", http.StatusBadGateway)
+			return
+		}
+		client, buffered, err := response.(http.Hijacker).Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		if _, err := fmt.Fprint(buffered, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			client.Close()
+			upstream.Close()
+			return
+		}
+		if err := buffered.Flush(); err != nil {
+			client.Close()
+			upstream.Close()
+			return
+		}
+		go func() { defer upstream.Close(); _, _ = io.Copy(upstream, buffered) }()
+		go func() { defer client.Close(); _, _ = io.Copy(client, upstream) }()
+	}))
+	defer proxyServer.Close()
+	proxyURL, err := url.Parse(proxyServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	targetURL := "wss://" + strings.TrimPrefix(target.URL, "https://") + "/socket"
+	dialer, err := newRelayDialer(ctx, targetURL, relayDialOptions{
+		Insecure:    true,
+		ECHMode:     ECHAuto,
+		echOverride: []byte{},
+		Logger:      zerolog.Nop(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer.Proxy = http.ProxyURL(proxyURL)
+	conn, _, err := dialer.DialContext(ctx, targetURL, nil)
+	if err != nil {
+		t.Fatalf("dial through HTTP proxy: %v", err)
+	}
+	conn.Close()
+	select {
+	case method := <-proxyRequests:
+		if method != http.MethodConnect {
+			t.Fatalf("proxy method = %q, want CONNECT", method)
+		}
+	case <-ctx.Done():
+		t.Fatal("proxy did not receive a request")
+	}
+}
+
+func TestWebSocketDialUsesOneAttemptWhenECHUnavailable(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -450,11 +420,11 @@ func TestWebSocketDialUsesOneChromeHelloWhenECHUnavailable(t *testing.T) {
 		t.Fatal("dial succeeded although the ClientHello was reset")
 	}
 	if got := connections.Load(); got != 1 {
-		t.Fatalf("connections = %d, want one initial Chromium-profile ClientHello", got)
+		t.Fatalf("connections = %d, want one TLS attempt", got)
 	}
 }
 
-func TestWebSocketDialECHOffDoesNotRetryChromeProfile(t *testing.T) {
+func TestWebSocketDialECHOffUsesOneAttempt(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

@@ -183,6 +183,7 @@ These flags can also be provided as environment variables (handy for Docker / Co
 | `LINKSOCKS_UPSTREAM_PROXY` | `--upstream-proxy` |
 | `LINKSOCKS_ECH` | `--ech` |
 | `LINKSOCKS_ECH_CONFIG` | `--ech-config` |
+| `LINKSOCKS_FASTOPEN` | `--fast-open` |
 
 ### Encrypted Client Hello
 
@@ -193,13 +194,10 @@ cached per hostname in memory; nothing is written to disk. Windows uses the
 DNS servers configured on its active network adapters. LinkSocks does not
 query public DNS services or relay HTTP endpoints for ECH configs.
 
-When no config is found, the first connection uses a Chromium 133 ClientHello
-profile with the relay hostname as plaintext SNI and HTTP/1.1 ALPN for the
-WebSocket Upgrade. This does not hide the hostname. If your DNS provider
-publishes an ECH config but your system resolver does not return it, provide the
-current config with `--ech-config`. `--ech off` uses the standard Go ClientHello
-and disables ECH.
-| `LINKSOCKS_FASTOPEN` | `--fast-open` |
+When no config is found, the connection uses TLS without ECH and the relay
+hostname remains visible. If your DNS provider publishes an ECH config but your
+system resolver does not return it, provide the current config with
+`--ech-config`. `--ech off` disables ECH.
 
 ## Upstream Proxy Format
 

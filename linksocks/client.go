@@ -2930,6 +2930,9 @@ func (c *LinkSocksClient) startForward(ctx context.Context) error {
 					return
 				default:
 					if err := c.maintainWebSocketConnection(ctx, index); err != nil {
+						if ctx.Err() != nil {
+							return
+						}
 						var nrErr *nonRetriableError
 						if !c.reconnect || errors.As(err, &nrErr) {
 							errChan <- err
@@ -2942,7 +2945,9 @@ func (c *LinkSocksClient) startForward(ctx context.Context) error {
 						c.batchLogger.log("retry_error", c.threads, func(count, total int) {
 							c.log.Warn().Err(err).Msgf("Connection error, waiting %s before retrying%s", relayBackoff, formatBatchProgressSuffix(count, total))
 						})
-						time.Sleep(relayBackoff)
+						if !waitForReconnect(ctx, relayBackoff) {
+							return
+						}
 						if !errors.As(err, &ceErr) {
 							relayBackoff = expBackoff(relayBackoff, 1.5, 10*time.Minute)
 						}
@@ -3039,6 +3044,9 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 		Logger:     c.log,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if errors.Is(err, websocket.ErrBadHandshake) {
 			c.batchLogger.log("handshake_error", c.threads, func(count, total int) {
 				c.log.Warn().Err(err).Msg("WebSocket handshake failed" + formatBatchProgressSuffix(count, total))
@@ -3255,6 +3263,9 @@ func (c *LinkSocksClient) startReverse(ctx context.Context) error {
 					return
 				default:
 					if err := c.maintainWebSocketConnection(ctx, index); err != nil {
+						if ctx.Err() != nil {
+							return
+						}
 						var nrErr *nonRetriableError
 						if !c.reconnect || errors.As(err, &nrErr) {
 							errChan <- err
@@ -3267,7 +3278,9 @@ func (c *LinkSocksClient) startReverse(ctx context.Context) error {
 						c.batchLogger.log("retry_error", c.threads, func(count, total int) {
 							c.log.Warn().Err(err).Msgf("Connection error, waiting %s before retrying%s", relayBackoff, formatBatchProgressSuffix(count, total))
 						})
-						time.Sleep(relayBackoff)
+						if !waitForReconnect(ctx, relayBackoff) {
+							return
+						}
 						if !errors.As(err, &ceErr) {
 							relayBackoff = expBackoff(relayBackoff, 1.5, 10*time.Minute)
 						}
@@ -3290,6 +3303,17 @@ func (c *LinkSocksClient) startReverse(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func waitForReconnect(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // messageDispatcher handles global WebSocket message dispatching
