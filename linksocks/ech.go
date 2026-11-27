@@ -1,7 +1,7 @@
 package linksocks
 
 import (
-	"github.com/linksocks/linksocks/internal/ech"
+	"github.com/linksocks/linksocks/ech"
 )
 
 // ECH modes accepted by --ech and LINKSOCKS_ECH.

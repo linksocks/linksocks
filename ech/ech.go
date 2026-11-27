@@ -319,11 +319,14 @@ func echFromRecords(records []dns.RR) ([]byte, time.Duration) {
 // Request describes one relay connection for ECH purposes.
 type Request struct {
 	// Host is the hostname being dialed.
-	Host     string
+	Host string
+	// Insecure skips certificate verification for the TLS connection.
 	Insecure bool
-	Mode     string
-	// Pinned replaces every discovery source (--ech-config).
+	// Mode is Auto or Off. An empty value is treated as Auto.
+	Mode string
+	// Pinned replaces discovery with this serialized ECHConfigList.
 	Pinned []byte
+	// Logger receives ECH discovery and handshake diagnostics.
 	Logger zerolog.Logger
 }
 
