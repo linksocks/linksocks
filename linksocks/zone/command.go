@@ -17,7 +17,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/google/uuid"
-	"github.com/linksocks/linksocks/ech"
+	"github.com/linksocks/linksocks/linksocks/ech"
 	"github.com/spf13/cobra"
 )
 

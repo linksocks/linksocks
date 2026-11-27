@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/linksocks/linksocks/zone"
+	"github.com/linksocks/linksocks/linksocks/zone"
 	"github.com/rs/zerolog"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"

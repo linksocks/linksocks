@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/linksocks/linksocks/ech"
+	"github.com/linksocks/linksocks/linksocks/ech"
 	"github.com/rs/zerolog"
 )
 
