@@ -32,9 +32,6 @@ type relayDialOptions struct {
 	// echHint is set by the dial layer when a connection failed without ECH,
 	// so callers can report the likely cause once.
 	echHint *string
-	// entryHost is the host of the relay URL the caller configured; it differs
-	// from the current hop after a redirect.
-	entryHost string
 	// NoEnvProxy ignores proxy settings from the environment.
 	NoEnvProxy bool
 	Logger     zerolog.Logger
@@ -80,13 +77,11 @@ func newRelayDialer(ctx context.Context, rawURL string, opt relayDialOptions) (*
 				override = opt.ECHConfig
 			}
 			dialer.TLSClientConfig = ech.Config(ctx, ech.Request{
-				Host:      parsed.Hostname(),
-				EntryHost: opt.entryHost,
-				Insecure:  opt.Insecure,
-				Mode:      echMode,
-				Proxy:     proxy,
-				Pinned:    override,
-				Logger:    opt.Logger,
+				Host:     parsed.Hostname(),
+				Insecure: opt.Insecure,
+				Mode:     echMode,
+				Pinned:   override,
+				Logger:   opt.Logger,
 			})
 		}
 	case "ws", "http":
@@ -111,12 +106,6 @@ func newRelayDialer(ctx context.Context, rawURL string, opt relayDialOptions) (*
 func dialRelayWebSocket(ctx context.Context, rawURL string, opt relayDialOptions) (*websocket.Conn, error) {
 	currentURL := rawURL
 	echRetried := false
-	if opt.entryHost == "" {
-		if parsed, err := url.Parse(rawURL); err == nil {
-			opt.entryHost = parsed.Hostname()
-		}
-	}
-
 	for redirectsLeft := MaxRedirects; redirectsLeft >= 0; redirectsLeft-- {
 		dialer, err := newRelayDialer(ctx, currentURL, opt)
 		if err != nil {

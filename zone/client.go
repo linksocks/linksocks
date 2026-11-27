@@ -149,17 +149,11 @@ func connect(ctx context.Context, opt options, identity ed25519.PrivateKey, acti
 		if echMode == "" {
 			echMode = ech.Auto
 		}
-		var proxy func(*http.Request) (*url.URL, error)
-		if !opt.noProxy {
-			proxy = http.ProxyFromEnvironment
-		}
 		dialer.TLSClientConfig = ech.Config(ctx, ech.Request{
-			Host:      u.Hostname(),
-			EntryHost: u.Hostname(),
-			Mode:      echMode,
-			Proxy:     proxy,
-			Pinned:    opt.echConfig,
-			Logger:    opt.logger,
+			Host:   u.Hostname(),
+			Mode:   echMode,
+			Pinned: opt.echConfig,
+			Logger: opt.logger,
 		})
 	}
 	ws, response, err := dialer.DialContext(ctx, u.String(), nil)

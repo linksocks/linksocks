@@ -177,23 +177,15 @@ linksocks client -t my_token -u ws://localhost:8765 --direct-mode auto
 
 ### Encrypted Client Hello
 
-启用 ECH 后 TLS ClientHello 不再携带中继域名，因此按 SNI 重置特定域名的网络不会
-切断连接。客户端按以下顺序查找配置：`--ech-config`、进程内缓存、明文 DNS（系统
-解析器，外加若干公共解析器；把 CNAME 链上的每个名字都问一遍、共两轮，UDP 被截断时
-改用 TCP，因为域名链会轮换）、DNS-over-HTTPS（阿里 DNS、Cloudflare 的 IP 与域名
-端点）、中继自身的 `/api/ech` 端点，最后是本次进程内中继已接受过的其他域名配置。
-不会写入磁盘。公共解析器是为了覆盖 Windows（没有 `resolv.conf`）以及本地解析器
-不返回该记录的网络。
+客户端查询中继域名的 HTTPS DNS 记录，沿 CNAME 链使用操作系统配置的 DNS 解析器查找
+`ech` 参数。每个重定向后的域名单独查询；配置按域名缓存在进程内，不写入磁盘。Windows
+使用当前启用的网络适配器所配置的 DNS 服务器。客户端不会查询公共 DNS 服务或中继 HTTP
+接口来获取 ECH 配置。
 
-找不到 ECH 配置时，首次 TLS 连接会使用 Chromium 133 的 ClientHello 配置。它保留明文中继
-域名作为 SNI，附带 GREASE ECH，并且只声明 WebSocket 所需的 HTTP/1.1 ALPN。这不是 ECH
-握手，不会隐藏域名；这样默认握手更接近浏览器，可兼容区别对待 ClientHello 的网络。
-`--ech off` 则保留标准 Go ClientHello。要隐藏中继域名，必须提供真实的 ECH 配置：
-
-```bash
-curl -sS https://l.zetx.tech/api/ech           # {"host":"...","ech":"AEX..."}
-linksocks connector -t token -u wss://l.zetx.tech --ech-config 'AEX...'
-```
+找不到 ECH 配置时，首次连接使用 Chromium 133 的 ClientHello 配置，SNI 仍是明文中继域名，
+ALPN 使用 WebSocket 所需的 HTTP/1.1，因此这时不会隐藏域名。如果 DNS 服务商已经发布 ECH
+配置，但系统解析器没有返回它，可用 `--ech-config` 指定当前配置。`--ech off` 会关闭 ECH，
+并使用标准 Go ClientHello。
 | `LINKSOCKS_FASTOPEN` | `--fast-open` |
 
 ## 上游代理 URL 格式

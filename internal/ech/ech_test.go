@@ -4,14 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -30,17 +29,10 @@ func resetECHState(t *testing.T) {
 	previousCache := echCache
 	echCache = map[string]cacheEntry{}
 	echCacheMu.Unlock()
-	echLastGoodMu.Lock()
-	previousLastGood := echLastGood
-	echLastGood = nil
-	echLastGoodMu.Unlock()
 	t.Cleanup(func() {
 		echCacheMu.Lock()
 		echCache = previousCache
 		echCacheMu.Unlock()
-		echLastGoodMu.Lock()
-		echLastGood = previousLastGood
-		echLastGoodMu.Unlock()
 	})
 }
 
@@ -95,20 +87,6 @@ func TestParseConfigList(t *testing.T) {
 	}
 }
 
-func TestECHFromPresentation(t *testing.T) {
-	record := `1 . alpn=h2 ipv4hint=104.26.10.150 ech="` + cloudflareECHConfig + `"`
-	list := echFromPresentation(record)
-	if len(list) == 0 {
-		t.Fatal("echFromPresentation found no config in a real Cloudflare record")
-	}
-	if decoded, err := base64.StdEncoding.DecodeString(cloudflareECHConfig); err != nil || string(decoded) != string(list) {
-		t.Fatalf("decoded config = %x, err = %v", list, err)
-	}
-	if list := echFromPresentation("1 . alpn=h2"); list != nil {
-		t.Fatal("echFromPresentation invented a config")
-	}
-}
-
 func TestECHFromRecords(t *testing.T) {
 	raw, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
 	if err != nil {
@@ -159,15 +137,11 @@ func startChainResolver(t *testing.T, echConfig string) string {
 	return packetConn.LocalAddr().String()
 }
 
-func stubDNSServers(t *testing.T, system, fallback []string) {
+func stubDNSServers(t *testing.T, servers []string) {
 	t.Helper()
-	previousSystem, previousFallback := systemDNSServers, fallbackDNSServers
-	systemDNSServers = func() []string { return system }
-	fallbackDNSServers = fallback
-	t.Cleanup(func() {
-		systemDNSServers = previousSystem
-		fallbackDNSServers = previousFallback
-	})
+	previous := systemDNSServers
+	systemDNSServers = func() []string { return servers }
+	t.Cleanup(func() { systemDNSServers = previous })
 }
 
 func TestSystemDNSFollowsCNAMEChain(t *testing.T) {
@@ -177,7 +151,7 @@ func TestSystemDNSFollowsCNAMEChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	address := startChainResolver(t, base64.StdEncoding.EncodeToString(raw))
-	stubDNSServers(t, []string{address}, nil)
+	stubDNSServers(t, []string{address})
 
 	list, _, answered := lookupECHViaSystemDNS(context.Background(), "relay.example.com")
 	if !answered {
@@ -188,23 +162,16 @@ func TestSystemDNSFollowsCNAMEChain(t *testing.T) {
 	}
 }
 
-// Windows has no resolv.conf, and a network that resets TLS by hostname may
-// still answer plaintext DNS: the public resolvers must be asked as well.
-func TestSystemDNFallsBackToPublicResolvers(t *testing.T) {
-	resetECHState(t)
-	raw, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
-	if err != nil {
-		t.Fatal(err)
+func TestDNSServersUsesOnlyOperatingSystemResolvers(t *testing.T) {
+	want := []string{"192.0.2.53:53", "2001:db8::53:53"}
+	stubDNSServers(t, want)
+	if got := dnsServers(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("dnsServers = %v, want system resolver list %v", got, want)
 	}
-	address := startChainResolver(t, base64.StdEncoding.EncodeToString(raw))
-	stubDNSServers(t, nil, []string{address})
 
-	list, _, _ := lookupECHViaSystemDNS(context.Background(), "relay.example.com")
-	if string(list) != string(raw) {
-		t.Fatalf("fallback resolvers returned %d bytes, want %d", len(list), len(raw))
-	}
-	if servers := dnsServers(); len(servers) > maxDNSServers {
-		t.Fatalf("dnsServers returned %d entries, want at most %d", len(servers), maxDNSServers)
+	stubDNSServers(t, nil)
+	if got := dnsServers(); len(got) != 0 {
+		t.Fatalf("dnsServers = %v, want no implicit public resolver", got)
 	}
 }
 
@@ -221,98 +188,6 @@ func TestLastCNAMETarget(t *testing.T) {
 	}
 }
 
-func TestECHFromDoHAnswerPicksTerminal(t *testing.T) {
-	var payload dohAnswer
-	payload.Answer = append(payload.Answer, struct {
-		Name string `json:"name"`
-		Type int    `json:"type"`
-		TTL  int    `json:"TTL"`
-		Data string `json:"data"`
-	}{Name: "relay.example.com.", Type: 5, TTL: 30, Data: "edge.example.net."})
-	if list, _, next := echFromDoHAnswer(payload); list != nil || next != "edge.example.net" {
-		t.Fatalf("chain step: list=%v next=%q", list, next)
-	}
-
-	raw, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload.Answer = []struct {
-		Name string `json:"name"`
-		Type int    `json:"type"`
-		TTL  int    `json:"TTL"`
-		Data string `json:"data"`
-	}{{Name: "edge.example.net.", Type: 65, TTL: 60, Data: `1 . alpn="h2" ech="` + base64.StdEncoding.EncodeToString(raw) + `"`}}
-	list, ttl, next := echFromDoHAnswer(payload)
-	if string(list) != string(raw) || ttl != time.Minute || next != "" {
-		t.Fatalf("terminal: %d bytes ttl=%v next=%q", len(list), ttl, next)
-	}
-}
-
-// One provider answering without a config must not stop the walk: another
-// provider may still carry it.
-func TestDiscoveryFallsThroughProviders(t *testing.T) {
-	resetECHState(t)
-
-	configList, key, err := echtest.ConfigAndKey("ech.test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = key
-	raw, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = raw
-
-	blind := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"Status": 0, "Answer": []map[string]any{
-			{"name": r.URL.Query().Get("name"), "type": 5, "TTL": 30, "data": "nowhere.example."},
-		}})
-	}))
-	defer blind.Close()
-	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"Status": 0, "Answer": []map[string]any{{
-			"name": r.URL.Query().Get("name"), "type": 65, "TTL": 300,
-			"data": `1 . alpn="h2" ech="` + base64.StdEncoding.EncodeToString(configList) + `"`,
-		}}})
-	}))
-	defer good.Close()
-
-	restoreProviders(t, []dohProvider{{name: "blind", baseURL: blind.URL}, {name: "good", baseURL: good.URL}})
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) { return nil, 0, false })
-
-	found := discoverECHConfigList(context.Background(), "relay.example.com", Request{}, nil, zerolog.Nop())
-	if string(found.list) != string(configList) {
-		t.Fatalf("discovery returned %d bytes, want the config from the second provider", len(found.list))
-	}
-	if found.source != "doh:good" {
-		t.Fatalf("source = %q, want doh:good", found.source)
-	}
-}
-
-// When nothing publishes a config, a config discovered earlier for another
-// relay host is reused: the deployed edge serves every relay hostname with the
-// same ECH key.
-func TestDiscoveryReusesConfigFromAnotherHost(t *testing.T) {
-	resetECHState(t)
-	configList, _, err := echtest.ConfigAndKey("ech.test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rememberLastGood(configList)
-	restoreProviders(t, nil)
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) { return nil, 0, true })
-	restoreRelayEndpoint(t, func(context.Context, string, func(*http.Request) (*url.URL, error), zerolog.Logger) ([]byte, time.Duration) {
-		return nil, 0
-	})
-
-	found := discoverECHConfigList(context.Background(), "blocked.example.com", Request{EntryHost: "blocked.example.com"}, nil, zerolog.Nop())
-	if string(found.list) != string(configList) || found.source != "reused" {
-		t.Fatalf("discovery = %d bytes from %q, want the reused config", len(found.list), found.source)
-	}
-}
-
 func TestDiscoveryCachesPerHost(t *testing.T) {
 	resetECHState(t)
 	configList, _, err := echtest.ConfigAndKey("ech.test")
@@ -320,14 +195,13 @@ func TestDiscoveryCachesPerHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	restoreProviders(t, nil)
 	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) {
 		calls++
 		return configList, time.Minute, true
 	})
 
 	for i := 0; i < 3; i++ {
-		if list := echConfigListFor(context.Background(), "relay.example.com", Request{}, nil); string(list) != string(configList) {
+		if list := echConfigListFor(context.Background(), "relay.example.com", zerolog.Nop()); string(list) != string(configList) {
 			t.Fatalf("call %d returned %d bytes", i, len(list))
 		}
 	}
@@ -336,53 +210,24 @@ func TestDiscoveryCachesPerHost(t *testing.T) {
 	}
 }
 
-// The relay entry point hands over its own ECH config, which is what makes a
-// redirect hop reachable on networks that reset unknown hostnames by SNI.
-func TestDiscoveryUsesRelayEndpoint(t *testing.T) {
+func TestDiscoveryDoesNotReuseConfigAcrossHosts(t *testing.T) {
 	resetECHState(t)
 	configList, _, err := echtest.ConfigAndKey("ech.test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	restoreProviders(t, nil)
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) { return nil, 0, true })
-
-	relay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/ech" {
-			http.NotFound(w, r)
-			return
+	restoreSystemLookup(t, func(_ context.Context, host string) ([]byte, time.Duration, bool) {
+		if host == "with-ech.example.com" {
+			return configList, time.Minute, true
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"host": "entry.example.com",
-			"ech":  base64.StdEncoding.EncodeToString(configList),
-		})
-	}))
-	defer relay.Close()
-
-	// Point the endpoint lookup at the local TLS server by overriding the
-	// transport: reuse the package lookup with a test host mapping.
-	restoreRelayEndpoint(t, func(ctx context.Context, entryHost string, proxy func(*http.Request) (*url.URL, error), log zerolog.Logger) ([]byte, time.Duration) {
-		response, err := relay.Client().Get(relay.URL + "/api/ech")
-		if err != nil {
-			return nil, 0
-		}
-		defer response.Body.Close()
-		var payload struct {
-			ECH string `json:"ech"`
-		}
-		if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-			return nil, 0
-		}
-		list, err := ParseConfigList(payload.ECH)
-		if err != nil {
-			return nil, 0
-		}
-		return list, 5 * time.Minute
+		return nil, 0, true
 	})
 
-	found := discoverECHConfigList(context.Background(), "cdn.example.com", Request{EntryHost: "entry.example.com"}, nil, zerolog.Nop())
-	if string(found.list) != string(configList) || found.source != "relay" {
-		t.Fatalf("discovery = %d bytes from %q, want the relay endpoint config", len(found.list), found.source)
+	if got := echConfigListFor(context.Background(), "with-ech.example.com", zerolog.Nop()); string(got) != string(configList) {
+		t.Fatalf("first host returned %d bytes, want %d", len(got), len(configList))
+	}
+	if got := echConfigListFor(context.Background(), "without-ech.example.com", zerolog.Nop()); len(got) != 0 {
+		t.Fatalf("second host inherited %d bytes from another host", len(got))
 	}
 }
 
@@ -500,20 +345,6 @@ type echoErr string
 
 func (e echoErr) Error() string { return string(e) }
 
-func restoreProviders(t *testing.T, providers []dohProvider) {
-	t.Helper()
-	previous := echDoHProviders
-	echDoHProviders = providers
-	t.Cleanup(func() { echDoHProviders = previous })
-}
-
-func restoreRelayEndpoint(t *testing.T, lookup func(context.Context, string, func(*http.Request) (*url.URL, error), zerolog.Logger) ([]byte, time.Duration)) {
-	t.Helper()
-	previous := echRelayEndpointLookup
-	echRelayEndpointLookup = lookup
-	t.Cleanup(func() { echRelayEndpointLookup = previous })
-}
-
 func restoreSystemLookup(t *testing.T, lookup func(context.Context, string) ([]byte, time.Duration, bool)) {
 	t.Helper()
 	previous := echSystemLookup
@@ -538,24 +369,16 @@ func TestConfigSkipsDiscoveryForIPLiterals(t *testing.T) {
 	}
 }
 
-// Every source together stays inside the discovery budget, so a network that
-// silently drops DNS, DNS-over-HTTPS and the relay endpoint delays a dial by
-// seconds rather than minutes.
+// A stalled system DNS query stays inside the discovery budget.
 func TestDiscoveryRespectsBudget(t *testing.T) {
 	resetECHState(t)
-	stubDNSServers(t, []string{"192.0.2.1:53"}, []string{"192.0.2.2:53"}) // TEST-NET, drops everything
-	restoreProviders(t, []dohProvider{{name: "blackhole", baseURL: "http://192.0.2.3/"}})
-	restoreRelayEndpoint(t, func(ctx context.Context, _ string, _ func(*http.Request) (*url.URL, error), _ zerolog.Logger) ([]byte, time.Duration) {
-		// The real lookup honours the request context; so must the stub.
-		select {
-		case <-ctx.Done():
-		case <-time.After(2 * discoveryBudget):
-		}
-		return nil, 0
+	restoreSystemLookup(t, func(ctx context.Context, _ string) ([]byte, time.Duration, bool) {
+		<-ctx.Done()
+		return nil, 0, false
 	})
 
 	started := time.Now()
-	list := echConfigListFor(context.Background(), "no-config.example", Request{EntryHost: "entry.example"}, nil)
+	list := echConfigListFor(context.Background(), "no-config.example", zerolog.Nop())
 	elapsed := time.Since(started)
 	if len(list) != 0 {
 		t.Fatalf("discovery returned %d bytes from a black hole", len(list))

@@ -3,24 +3,18 @@
 // A client that offers ECH hides the relay hostname from the TLS ClientHello,
 // which is what keeps the connection alive on networks that block specific
 // hostnames by SNI. Because that network behaviour is exactly when the ECH
-// config is hardest to fetch, discovery walks several sources: a manual
-// override, an in-process cache, the system resolver, several DNS-over-HTTPS
-// providers, the relay's own /api/ech endpoint, and finally a config
-// discovered earlier for another relay host on the same Cloudflare edge.
-// Nothing is written to disk: a pinned config is passed in every run.
+// config is hardest to fetch, discovery reads the host's HTTPS DNS record
+// through the operating system's configured resolvers. A user can pin a config
+// with --ech-config. Nothing is written to disk.
 package ech
 
 import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -73,54 +67,23 @@ func ParseConfigList(value string) ([]byte, error) {
 	return nil, errors.New("ech config must be a base64 ECHConfigList (or @file containing one)")
 }
 
-// dohProvider is one DNS-over-HTTPS endpoint that speaks the JSON API.
-type dohProvider struct {
-	name    string
-	baseURL string
-}
-
-// dohProviders are tried in order; hosts reached from networks that block
-// Cloudflare's resolver still work through the others. Each provider gets its
-// own short timeout so a blocked endpoint costs seconds, not minutes.
-var dohProviders = []dohProvider{
-	{name: "alidns", baseURL: "https://dns.alidns.com/resolve"},
-	// Addressed by IP on purpose: a network that resets hostnames by SNI
-	// cannot read a name out of this connection, and the address stays
-	// reachable where cloudflare-dns.com is blocked.
-	{name: "cloudflare-ip", baseURL: "https://1.1.1.1/dns-query"},
-	{name: "cloudflare", baseURL: "https://cloudflare-dns.com/dns-query"},
-	{name: "google", baseURL: "https://dns.google/resolve"},
-}
-
-// echDoHProviders and echSystemLookup are swapped in tests.
+// echSystemLookup and systemDNSServers are swapped in tests.
 var (
-	echDoHProviders = dohProviders
-	echSystemLookup = lookupECHViaSystemDNS
-	// echRelayEndpointLookup is stubbed in tests.
-	echRelayEndpointLookup = lookupViaRelayEndpoint
-	// systemDNSServers is stubbed in tests.
+	echSystemLookup  = lookupECHViaSystemDNS
 	systemDNSServers = configuredDNSServers
-	// fallbackDNSServers are public plaintext resolvers; AliDNS and DNSPod
-	// answer from networks that block foreign resolvers, Cloudflare and
-	// Google cover the other direction.
-	fallbackDNSServers = []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
-	dohTimeout         = 5 * time.Second
-	maxCNAMEHops       = 8
+	maxCNAMEHops     = 8
 	// systemDNSNames bounds how many names from a CNAME chain the system
 	// resolver is asked about, because zones rotate the chain between queries.
 	systemDNSNames = 6
 	// systemDNSPasses bounds how many times the walk restarts from the
 	// original name, catching a rotation that puts the record back in view.
 	systemDNSPasses = 2
-	// systemDNSBudget bounds one full plaintext-DNS walk, so a black-holed
-	// resolver cannot delay the dial for long.
-	systemDNSBudget = 6 * time.Second
-	// discoveryBudget bounds every source together: a network that silently
-	// drops DNS and DNS-over-HTTPS must not add up to a minute of waiting
-	// before the dial proceeds without ECH.
-	discoveryBudget = 8 * time.Second
+	// DNS discovery must not hold up the browser-style connection when the
+	// system resolver has no ECH record.
+	systemDNSBudget = 2 * time.Second
+	discoveryBudget = 2 * time.Second
 	// dnsQueryTimeout bounds a single query.
-	dnsQueryTimeout = 2 * time.Second
+	dnsQueryTimeout = time.Second
 	// maxDNSServers caps how many resolvers one walk asks.
 	maxDNSServers = 6
 )
@@ -128,12 +91,7 @@ var (
 const (
 	echCacheMinTTL  = time.Minute
 	echCacheMaxTTL  = time.Hour
-	echCacheMissTTL = 5 * time.Minute
-	// echStaleGrace keeps a discovered config usable long after its record
-	// TTL, because a network that blocks the relay hostname also tends to
-	// block the lookups that would refresh it. A rotated key only costs one
-	// failed handshake, which the dial layer retries without ECH.
-	echStaleGrace = 30 * 24 * time.Hour
+	echCacheMissTTL = 30 * time.Second
 )
 
 type cacheEntry struct {
@@ -144,24 +102,7 @@ type cacheEntry struct {
 var (
 	echCacheMu sync.Mutex
 	echCache   = map[string]cacheEntry{}
-	// echLastGood is the most recent config discovered for any host. The
-	// deployed edge serves several relay hostnames from the same ECH key, so
-	// a config found for the entry point unlocks the redirect target too.
-	echLastGood   []byte
-	echLastGoodMu sync.Mutex
 )
-
-func rememberLastGood(list []byte) {
-	echLastGoodMu.Lock()
-	echLastGood = list
-	echLastGoodMu.Unlock()
-}
-
-func lastGood() []byte {
-	echLastGoodMu.Lock()
-	defer echLastGoodMu.Unlock()
-	return echLastGood
-}
 
 // discoverySources names the source that produced a config, for logging.
 type discovery struct {
@@ -172,8 +113,7 @@ type discovery struct {
 
 // echConfigListFor returns the serialized ECHConfigList published for host, or
 // nil when nothing usable is found.
-func echConfigListFor(ctx context.Context, host string, req Request, proxy func(*http.Request) (*url.URL, error)) []byte {
-	log := req.Logger
+func echConfigListFor(ctx context.Context, host string, log zerolog.Logger) []byte {
 	if host == "" {
 		return nil
 	}
@@ -187,12 +127,11 @@ func echConfigListFor(ctx context.Context, host string, req Request, proxy func(
 
 	discoveryCtx, cancel := context.WithTimeout(ctx, discoveryBudget)
 	defer cancel()
-	found := discoverECHConfigList(discoveryCtx, host, req, proxy, log)
+	found := discoverECHConfigList(discoveryCtx, host, log)
 	ttl := found.ttl
 	if ttl <= 0 {
 		ttl = echCacheMissTTL
-	}
-	if ttl < echCacheMinTTL {
+	} else if ttl < echCacheMinTTL {
 		ttl = echCacheMinTTL
 	}
 	if ttl > echCacheMaxTTL {
@@ -212,59 +151,23 @@ func echConfigListFor(ctx context.Context, host string, req Request, proxy func(
 			Int("config_bytes", len(found.list)).
 			Str("ech_config", base64.StdEncoding.EncodeToString(found.list)).
 			Msg("Using Encrypted Client Hello for the relay connection")
-		rememberLastGood(found.list)
 	}
 	return found.list
 }
 
-// discoverECHConfigList walks the sources in order and returns the first
-// non-empty config. A source that answers "no config" does not stop the walk:
-// resolvers disagree about which name in a CNAME chain carries the HTTPS
-// record, so the next source may still succeed.
-func discoverECHConfigList(ctx context.Context, host string, req Request, proxy func(*http.Request) (*url.URL, error), log zerolog.Logger) discovery {
-	var sawAnswer bool
-
-	// 1. In-process memory: cheapest.
+// discoverECHConfigList reads the ECH configuration published for this host
+// through the operating system's DNS resolvers.
+func discoverECHConfigList(ctx context.Context, host string, log zerolog.Logger) discovery {
 	if entry, ok := cachedEntry(host); ok {
 		return discovery{list: entry, source: "cache"}
 	}
 
-	// 2. System resolver.
-	if list, ttl, answered := echSystemLookup(ctx, host); len(list) > 0 {
+	list, ttl, answered := echSystemLookup(ctx, host)
+	if len(list) > 0 {
 		return discovery{list: list, source: "system-dns", ttl: ttl}
-	} else if answered {
-		sawAnswer = true
 	}
 
-	// 3. DNS-over-HTTPS providers.
-	for _, provider := range echDoHProviders {
-		list, ttl, answered := lookupECHViaDoH(ctx, provider, host, proxy, log)
-		if len(list) > 0 {
-			return discovery{list: list, source: "doh:" + provider.name, ttl: ttl}
-		}
-		if answered {
-			sawAnswer = true
-		}
-	}
-
-	// 4. The relay entry point itself: it is reachable (this is the hop that
-	// already works), so it can hand over the config for its own name, which
-	// the deployed edge serves with the same ECH key as the redirect target.
-	if req.EntryHost != "" {
-		if list, ttl := echRelayEndpointLookup(ctx, req.EntryHost, proxy, log); len(list) > 0 {
-			return discovery{list: list, source: "relay", ttl: ttl}
-		}
-	}
-
-	// 5. A config discovered for another relay host on the same edge. The
-	// deployed edge serves every relay hostname with the same ECH key, and a
-	// wrong key only costs one failed handshake.
-	if list := lastGood(); len(list) > 0 {
-		log.Debug().Str("host", host).Msg("Reusing an ECH config discovered for another relay host")
-		return discovery{list: list, source: "reused"}
-	}
-
-	if sawAnswer {
+	if answered {
 		log.Trace().Str("host", host).Msg("Relay host publishes no ECH config")
 	}
 	return discovery{}
@@ -280,10 +183,9 @@ func cachedEntry(host string) ([]byte, bool) {
 	return entry.list, true
 }
 
-// lookupECHViaSystemDNS queries the resolver from resolv.conf for the host's
-// HTTPS record, following CNAME chains itself because many resolvers return
-// only the chain and not the terminal HTTPS record. answered reports whether
-// the resolver replied at all.
+// lookupECHViaSystemDNS queries the operating system's configured resolvers for
+// the host's HTTPS record and follows CNAME chains. answered reports whether a
+// resolver replied at all.
 func lookupECHViaSystemDNS(ctx context.Context, host string) (list []byte, ttl time.Duration, answered bool) {
 	servers := dnsServers()
 	if len(servers) == 0 {
@@ -321,36 +223,10 @@ func lookupECHViaSystemDNS(ctx context.Context, host string) (list []byte, ttl t
 	return nil, 0, answeredAny
 }
 
-// dnsServers lists the plaintext resolvers to ask: the system configuration
-// when it can be read, then well-known public resolvers.
-//
-// The public resolvers exist because the system configuration is not always
-// available (Windows has no resolv.conf) and because resolvers disagree about
-// a rotating CNAME chain: one answers with the HTTPS record, another with only
-// the chain. Queries are plaintext on purpose — the ECH config is public data,
-// and a network that resets TLS connections by hostname still resolves names.
 func dnsServers() []string {
 	servers := systemDNSServers()
-	servers = append(servers, fallbackDNSServers...)
 	if len(servers) > maxDNSServers {
 		servers = servers[:maxDNSServers]
-	}
-	return servers
-}
-
-// configuredDNSServers reads the resolver list from the system configuration.
-func configuredDNSServers() []string {
-	config, err := dns.ClientConfigFromFile("/etc/resolv.conf")
-	if err != nil || len(config.Servers) == 0 {
-		return nil
-	}
-	port := config.Port
-	if port == "" {
-		port = "53"
-	}
-	servers := make([]string, 0, len(config.Servers))
-	for _, server := range config.Servers {
-		servers = append(servers, net.JoinHostPort(server, port))
 	}
 	return servers
 }
@@ -424,91 +300,6 @@ func lastCNAMETarget(records []dns.RR) (string, bool) {
 	return target, target != ""
 }
 
-// lookupECHViaDoH asks one DNS-over-HTTPS provider and follows CNAME chains in
-// its answer. answered reports whether the provider replied at all.
-func lookupECHViaDoH(ctx context.Context, provider dohProvider, host string, proxy func(*http.Request) (*url.URL, error), log zerolog.Logger) (list []byte, ttl time.Duration, answered bool) {
-	client := &http.Client{Timeout: dohTimeout, Transport: &http.Transport{Proxy: proxy}}
-	defer client.CloseIdleConnections()
-
-	name := host
-	for hop := 0; hop < maxCNAMEHops; hop++ {
-		payload, ok := dohQuery(ctx, client, provider, name, log)
-		if !ok {
-			return nil, 0, false
-		}
-		answered = true
-		list, ttl, next := echFromDoHAnswer(payload)
-		if len(list) > 0 {
-			return list, ttl, true
-		}
-		if next == "" {
-			return nil, 0, true
-		}
-		name = next
-	}
-	return nil, 0, answered
-}
-
-type dohAnswer struct {
-	Status int `json:"Status"`
-	Answer []struct {
-		Name string `json:"name"`
-		Type int    `json:"type"`
-		TTL  int    `json:"TTL"`
-		Data string `json:"data"`
-	} `json:"Answer"`
-}
-
-func dohQuery(ctx context.Context, client *http.Client, provider dohProvider, name string, log zerolog.Logger) (dohAnswer, bool) {
-	requestURL := provider.baseURL + "?name=" + url.QueryEscape(name) + "&type=HTTPS"
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
-	if err != nil {
-		return dohAnswer{}, false
-	}
-	request.Header.Set("accept", "application/dns-json")
-	response, err := client.Do(request)
-	if err != nil {
-		log.Trace().Err(err).Str("provider", provider.name).Str("name", name).Msg("ECH lookup over DNS-over-HTTPS failed")
-		return dohAnswer{}, false
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		log.Trace().Int("status", response.StatusCode).Str("provider", provider.name).Msg("ECH lookup over DNS-over-HTTPS was rejected")
-		return dohAnswer{}, false
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<16))
-	if err != nil {
-		return dohAnswer{}, false
-	}
-	var payload dohAnswer
-	if err := json.Unmarshal(body, &payload); err != nil {
-		// Some providers answer with a different envelope; a missing parse is
-		// not an answer we can use.
-		log.Trace().Err(err).Str("provider", provider.name).Msg("ECH lookup returned an unexpected payload")
-		return dohAnswer{}, false
-	}
-	return payload, true
-}
-
-// echFromDoHAnswer extracts the ECH config, its TTL, and the next CNAME name.
-func echFromDoHAnswer(payload dohAnswer) ([]byte, time.Duration, string) {
-	next := ""
-	for _, answer := range payload.Answer {
-		switch answer.Type {
-		case 65: // HTTPS
-			if list := echFromPresentation(answer.Data); len(list) > 0 {
-				return list, time.Duration(answer.TTL) * time.Second, ""
-			}
-			if answer.TTL > 0 {
-				return nil, time.Duration(answer.TTL) * time.Second, ""
-			}
-		case 5: // CNAME
-			next = strings.TrimSuffix(answer.Data, ".")
-		}
-	}
-	return nil, 0, next
-}
-
 // echFromRecords extracts the ECH config list from HTTPS records in an answer.
 func echFromRecords(records []dns.RR) ([]byte, time.Duration) {
 	for _, record := range records {
@@ -525,37 +316,12 @@ func echFromRecords(records []dns.RR) ([]byte, time.Duration) {
 	return nil, 0
 }
 
-// echFromPresentation extracts the ech parameter from an HTTPS record in
-// presentation format, e.g. `1 . alpn=h2 ech="AEX..."`.
-func echFromPresentation(text string) []byte {
-	for _, field := range strings.Fields(text) {
-		value, ok := strings.CutPrefix(field, "ech=")
-		if !ok {
-			continue
-		}
-		value = strings.Trim(value, `"`)
-		if decoded, err := base64.StdEncoding.DecodeString(value); err == nil {
-			return decoded
-		}
-		if decoded, err := base64.RawURLEncoding.DecodeString(value); err == nil {
-			return decoded
-		}
-	}
-	return nil
-}
-
 // Request describes one relay connection for ECH purposes.
 type Request struct {
 	// Host is the hostname being dialed.
-	Host string
-	// EntryHost is the hostname of the relay URL the user configured. When it
-	// differs from Host the connection is a redirect hop, and the entry point
-	// can supply the config for its own name over the channel that already
-	// works.
-	EntryHost string
-	Insecure  bool
-	Mode      string
-	Proxy     func(*http.Request) (*url.URL, error)
+	Host     string
+	Insecure bool
+	Mode     string
 	// Pinned replaces every discovery source (--ech-config).
 	Pinned []byte
 	Logger zerolog.Logger
@@ -582,7 +348,7 @@ func Config(ctx context.Context, req Request) *tls.Config {
 	}
 	list := req.Pinned
 	if list == nil {
-		list = echConfigListFor(ctx, host, req, req.Proxy)
+		list = echConfigListFor(ctx, host, log)
 	}
 	if len(list) == 0 {
 		return config
@@ -595,36 +361,10 @@ func Config(ctx context.Context, req Request) *tls.Config {
 	}
 	config.VerifyConnection = func(state tls.ConnectionState) error {
 		log.Debug().Str("host", host).Bool("ech_accepted", state.ECHAccepted).Msg("Relay TLS handshake finished")
-		if state.ECHAccepted {
-			// The key just proved itself against this host, so keep it: a
-			// network that blocks the relay hostname also blocks the lookups
-			// that would fetch the config again.
-			rememberAccepted(host, list)
-		}
 		return nil
 	}
 	return config
 }
-
-// rememberAccepted stores a config that a relay accepted, once per host and
-// key per process, so pinned configs survive as cache entries too.
-func rememberAccepted(host string, list []byte) {
-	key := host + "|" + base64.StdEncoding.EncodeToString(list)
-	acceptedMu.Lock()
-	if acceptedSeen[key] {
-		acceptedMu.Unlock()
-		return
-	}
-	acceptedSeen[key] = true
-	acceptedMu.Unlock()
-
-	rememberLastGood(list)
-}
-
-var (
-	acceptedMu   sync.Mutex
-	acceptedSeen = map[string]bool{}
-)
 
 // HandshakeFailed reports whether a dial error came from ECH negotiation or a
 // malformed ECH config, in which case the caller should retry without ECH.
@@ -634,51 +374,6 @@ func HandshakeFailed(err error) bool {
 	}
 	text := strings.ToLower(err.Error())
 	return strings.Contains(text, "ech") || strings.Contains(text, "encrypted client hello")
-}
-
-// lookupViaRelayEndpoint asks the relay's own /api/ech endpoint for the ECH
-// config of its hostname. Relays that predate the endpoint answer 404 and the
-// walk continues.
-func lookupViaRelayEndpoint(ctx context.Context, entryHost string, proxy func(*http.Request) (*url.URL, error), log zerolog.Logger) ([]byte, time.Duration) {
-	if entryHost == "" {
-		return nil, 0
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+entryHost+"/api/ech", nil)
-	if err != nil {
-		return nil, 0
-	}
-	client := &http.Client{
-		Timeout: 8 * time.Second,
-		// No fixed ServerName: the entry point answers with a redirect to the
-		// backend, and each hop must present its own SNI.
-		Transport: &http.Transport{Proxy: proxy},
-	}
-	defer client.CloseIdleConnections()
-	response, err := client.Do(request)
-	if err != nil {
-		log.Trace().Err(err).Str("host", entryHost).Msg("ECH lookup through the relay endpoint failed")
-		return nil, 0
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, 0
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<14))
-	if err != nil {
-		return nil, 0
-	}
-	var payload struct {
-		ECH string `json:"ech"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil || payload.ECH == "" {
-		return nil, 0
-	}
-	list, err := ParseConfigList(payload.ECH)
-	if err != nil || len(list) == 0 {
-		return nil, 0
-	}
-	// The relay config is per zone; refresh it on the record's usual cadence.
-	return list, 5 * time.Minute
 }
 
 // Offered reports whether the TLS configuration carries an ECH config list.

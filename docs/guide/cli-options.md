@@ -186,29 +186,19 @@ These flags can also be provided as environment variables (handy for Docker / Co
 
 ### Encrypted Client Hello
 
-With ECH the TLS ClientHello no longer carries the relay hostname, which keeps
-the connection alive on networks that reset specific hostnames by SNI. The
-client finds the config through, in order: `--ech-config`, an in-process cache,
-plaintext DNS (the system resolver plus well-known public resolvers, asking
-about every name on the CNAME chain, twice, over UDP and TCP, because zones
-rotate the chain), DNS-over-HTTPS providers (AliDNS, and Cloudflare by IP and
-by name), the relay's own `/api/ech` endpoint, and finally a config already
-accepted for another relay host in this process. Nothing is written to disk.
-The public resolvers matter on Windows, which has no `resolv.conf`, and on
-networks where the local resolver hides the record.
+The client looks up the `ech` parameter in the relay hostname's HTTPS DNS
+record, following CNAMEs through the operating system's configured DNS
+resolvers. Redirects are looked up separately for each hostname. Configs are
+cached per hostname in memory; nothing is written to disk. Windows uses the
+DNS servers configured on its active network adapters. LinkSocks does not
+query public DNS services or relay HTTP endpoints for ECH configs.
 
-When no config is found, the first TLS connection uses a Chromium 133
-ClientHello profile. It retains the relay hostname as plaintext SNI, includes
-GREASE ECH, and offers only HTTP/1.1 ALPN for the WebSocket Upgrade. This is
-not an ECH handshake and does not hide the hostname; it matches browser TLS
-behavior for networks that distinguish ClientHello profiles. `--ech off`
-keeps the standard Go ClientHello. To hide the relay hostname, provide a real
-ECH config:
-
-```bash
-curl -sS https://l.zetx.tech/api/ech           # {"host":"...","ech":"AEX..."}
-linksocks connector -t token -u wss://l.zetx.tech --ech-config 'AEX...'
-```
+When no config is found, the first connection uses a Chromium 133 ClientHello
+profile with the relay hostname as plaintext SNI and HTTP/1.1 ALPN for the
+WebSocket Upgrade. This does not hide the hostname. If your DNS provider
+publishes an ECH config but your system resolver does not return it, provide the
+current config with `--ech-config`. `--ech off` uses the standard Go ClientHello
+and disables ECH.
 | `LINKSOCKS_FASTOPEN` | `--fast-open` |
 
 ## Upstream Proxy Format
