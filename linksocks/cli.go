@@ -127,7 +127,7 @@ func (cli *CLI) initCommands() {
 	webCmd.Flags().StringP("url", "u", "ws://localhost:8765", "linksocks.js server address")
 	webCmd.Flags().StringArrayP("local", "l", nil, "Local backend URL, repeatable (e.g. http://127.0.0.1:8080)")
 	webCmd.Flags().StringP("domain-prefix", "p", "", "Domain prefix for a custom host under the relay's WEB_ZONE (e.g. blog for blog.team1.cc.cd)")
-	webCmd.Flags().String("ech", ECHAuto, "Encrypted Client Hello for the relay connection (auto|off)")
+	webCmd.Flags().String("ech", ECHAuto, "Encrypted Client Hello for the relay connection (auto|off); auto discovers ECH through system DNS and global DoH")
 	webCmd.Flags().String("ech-config", "", "Pinned ECH config list for the relay connection as base64 (or @file); replaces DNS discovery")
 	webCmd.Flags().String("error-page", "", "HTML file served to visitors when a request fails (may use {{status}}, {{title}} and {{message}})")
 	webCmd.Flags().Bool("insecure", false, "Skip TLS certificate verification for https backends")
@@ -154,7 +154,7 @@ func (cli *CLI) initCommands() {
 		cmd.Flags().StringP("upstream-proxy", "x", "", "Upstream proxy (e.g., socks5://user:pass@127.0.0.1:1080 or http://user:pass@127.0.0.1:8080)")
 		cmd.Flags().BoolP("fast-open", "f", false, "Assume connection success and allow data transfer immediately")
 		cmd.Flags().BoolP("no-env-proxy", "E", false, "Ignore proxy settings from environment variables when connecting to the websocket server")
-		cmd.Flags().String("ech", ECHAuto, "Encrypted Client Hello for the relay connection (auto|off)")
+		cmd.Flags().String("ech", ECHAuto, "Encrypted Client Hello for the relay connection (auto|off); auto discovers ECH through system DNS and global DoH")
 		cmd.Flags().String("ech-config", "", "Pinned ECH config list for relay connections as base64 (or @file); replaces DNS discovery")
 		cmd.Flags().String("protocol-version", "v2", "Protocol generation (v2|v1); v2 is end-to-end encrypted and requires an upgraded relay")
 

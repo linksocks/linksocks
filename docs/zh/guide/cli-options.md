@@ -174,17 +174,14 @@ linksocks client -t my_token -u ws://localhost:8765 --direct-mode auto
 | `LINKSOCKS_UPSTREAM_PROXY` | `--upstream-proxy` |
 | `LINKSOCKS_ECH` | `--ech` |
 | `LINKSOCKS_ECH_CONFIG` | `--ech-config` |
+| `LINKSOCKS_ECH_DOH` | 追加的 HTTPS DoH 解析器地址，多个地址用逗号分隔 |
 | `LINKSOCKS_FASTOPEN` | `--fast-open` |
 
 ### Encrypted Client Hello
 
-客户端查询中继域名的 HTTPS DNS 记录，沿 CNAME 链使用操作系统配置的 DNS 解析器查找
-`ech` 参数。每个重定向后的域名单独查询；配置按域名缓存在进程内，不写入磁盘。Windows
-使用当前启用的网络适配器所配置的 DNS 服务器。客户端不会查询公共 DNS 服务或中继 HTTP
-接口来获取 ECH 配置。
+客户端会并行查询操作系统配置的 DNS 解析器，以及全球公共 DoH（Cloudflare、Google Public DNS、Quad9），查找 HTTPS DNS（Type 65）记录中的 `ech` 参数。每个解析器独立跟随 CNAME 与 HTTPS AliasMode 目标，找到首个可用配置后即停止其他查询。每个重定向目标单独发现，配置按域名缓存在进程内。Windows 使用活动网络适配器配置的 DNS；Unix 读取 `/etc/resolv.conf`。可通过逗号分隔的 HTTPS URL，使用 `LINKSOCKS_ECH_DOH` 追加自定义 DoH 解析器。`--ech-config` 固定配置并跳过自动发现。
 
-找不到 ECH 配置时，连接不使用 ECH，中继域名仍然可见。如果 DNS 服务商已经发布 ECH 配置，
-但系统解析器没有返回它，可用 `--ech-config` 指定当前配置。`--ech off` 会关闭 ECH。
+找不到配置时，`auto` 模式会在不使用 ECH 的情况下连接，中继域名仍然可见。`--ech off` 会关闭 ECH。
 
 ## 上游代理 URL 格式
 

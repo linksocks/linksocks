@@ -35,7 +35,7 @@ Proxy channels are end-to-end encrypted (protocol generation 2): the provider an
 8. Command-line usage, API server, and library integration.
 9. Serverless relay server supported by Cloudflare Worker.
 10. Zone networks with virtual IPv4 addresses: a local SOCKS5 proxy by default, or an L2 TAP interface with `--vlan` (Linux, or Windows with TAP-Windows6).
-11. Encrypted Client Hello by default: relay connections hide the target hostname when its HTTPS DNS record provides an ECH config. You can pin a config with `--ech-config`; nothing is written to disk.
+11. Encrypted Client Hello by default: relay connections automatically discover ECH from HTTPS DNS records using system DNS and a global DoH resolver pool. CNAME and HTTPS AliasMode chains are supported; `--ech-config` can pin a config.
 
 ## Potential Applications
 

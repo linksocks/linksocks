@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -87,6 +88,26 @@ func TestParseConfigList(t *testing.T) {
 	}
 }
 
+func TestValidECHConfigList(t *testing.T) {
+	valid, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !validECHConfigList(valid) {
+		t.Fatal("valid ECHConfigList was rejected")
+	}
+	for _, invalid := range [][]byte{
+		nil,
+		{0, 0},
+		{0, 4, 0xfe, 0x0d, 0, 0},
+		{0, 5, 0xfe, 0x0d, 0, 2, 0x01},
+	} {
+		if validECHConfigList(invalid) {
+			t.Errorf("invalid ECHConfigList %x was accepted", invalid)
+		}
+	}
+}
+
 func TestECHFromRecords(t *testing.T) {
 	raw, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
 	if err != nil {
@@ -105,10 +126,8 @@ func TestECHFromRecords(t *testing.T) {
 	}
 }
 
-// A local resolver that answers CNAME chains the way AliDNS does: only the
-// chain, never the terminal HTTPS record, so the client must follow it.
-// startChainResolver answers a CNAME chain like the real zone: the first name
-// only carries a CNAME, the terminal name carries the HTTPS record.
+// A local resolver returns a CNAME chain in separate answers, so discovery
+// must follow the chain to find the terminal HTTPS record.
 func startChainResolver(t *testing.T, echConfig string) string {
 	t.Helper()
 	packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -135,6 +154,64 @@ func startChainResolver(t *testing.T, echConfig string) string {
 	go func() { _ = server.ActivateAndServe() }()
 	t.Cleanup(func() { _ = server.Shutdown() })
 	return packetConn.LocalAddr().String()
+}
+
+func startDoHResolver(t *testing.T, echConfig string) *httptest.Server {
+	return startDoHResolverWithAlias(t, echConfig, false)
+}
+
+func startDoHResolverWithAlias(t *testing.T, echConfig string, aliasMode bool) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		payload, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+		query := new(dns.Msg)
+		if err := query.Unpack(payload); err != nil || len(query.Question) != 1 {
+			http.Error(w, "invalid DNS message", http.StatusBadRequest)
+			return
+		}
+		reply := new(dns.Msg)
+		reply.SetReply(query)
+		switch query.Question[0].Name {
+		case "relay.example.com.":
+			if aliasMode {
+				record, err := dns.NewRR("relay.example.com. 42 IN HTTPS 0 edge.example.net.")
+				if err != nil {
+					http.Error(w, "invalid alias record", http.StatusInternalServerError)
+					return
+				}
+				reply.Answer = []dns.RR{record}
+			} else {
+				reply.Answer = []dns.RR{&dns.CNAME{
+					Hdr:    dns.RR_Header{Name: "relay.example.com.", Rrtype: dns.TypeCNAME, Ttl: 42},
+					Target: "edge.example.net.",
+				}}
+			}
+		case "edge.example.net.":
+			record, err := dns.NewRR(`edge.example.net. 60 IN HTTPS 1 . alpn="h2" ech="` + echConfig + `"`)
+			if err != nil {
+				http.Error(w, "invalid test record", http.StatusInternalServerError)
+				return
+			}
+			reply.Answer = []dns.RR{record}
+		default:
+			reply.Rcode = dns.RcodeNameError
+		}
+		body, err := reply.Pack()
+		if err != nil {
+			http.Error(w, "failed to encode DNS response", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(body)
+	}))
 }
 
 func stubDNSServers(t *testing.T, servers []string) {
@@ -211,6 +288,122 @@ func TestDNSServersUsesOnlyOperatingSystemResolvers(t *testing.T) {
 	stubDNSServers(t, nil)
 	if got := dnsServers(); len(got) != 0 {
 		t.Fatalf("dnsServers = %v, want no implicit public resolver", got)
+	}
+}
+
+func TestDefaultDoHResolversAreGlobal(t *testing.T) {
+	t.Setenv("LINKSOCKS_ECH_DOH", "")
+	resolvers := configuredDoHResolvers()
+	want := []string{"cloudflare", "google", "quad9"}
+	if len(resolvers) != len(want) {
+		t.Fatalf("default DoH resolver count = %d, want %d", len(resolvers), len(want))
+	}
+	for i, name := range want {
+		if resolvers[i].name != name {
+			t.Errorf("resolver %d = %q, want %q", i, resolvers[i].name, name)
+		}
+	}
+	for _, resolver := range resolvers {
+		switch resolver.endpoint {
+		case "https://dns.alidns.com/dns-query", "https://doh.pub/dns-query", "https://doh.360.cn/dns-query":
+			t.Fatalf("regional resolver %q must not be in the global defaults", resolver.endpoint)
+		}
+	}
+}
+
+func TestConfiguredDoHResolversAppendsCustomEndpoints(t *testing.T) {
+	t.Setenv("LINKSOCKS_ECH_DOH", "https://resolver.example/dns-query,not-a-url")
+	resolvers := configuredDoHResolvers()
+	if len(resolvers) != len(defaultDoHResolvers)+1 {
+		t.Fatalf("configured DoH resolver count = %d, want %d", len(resolvers), len(defaultDoHResolvers)+1)
+	}
+	if got := resolvers[len(resolvers)-1].endpoint; got != "https://resolver.example/dns-query" {
+		t.Fatalf("custom resolver = %q", got)
+	}
+}
+
+func TestDoHDiscoveryFollowsCNAMEChainAndUsesMinimumTTL(t *testing.T) {
+	configList, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := startDoHResolver(t, cloudflareECHConfig)
+	defer server.Close()
+
+	list, ttl, answered := lookupECHViaDoH(context.Background(), "relay.example.com", dohResolver{
+		name:     "test",
+		endpoint: server.URL,
+	})
+	if !answered || string(list) != string(configList) {
+		t.Fatalf("DoH lookup: answered=%v config_bytes=%d, want %d", answered, len(list), len(configList))
+	}
+	if ttl != 42*time.Second {
+		t.Fatalf("DoH chain TTL = %v, want 42s", ttl)
+	}
+}
+
+func TestDoHDiscoveryFollowsHTTPSAliasMode(t *testing.T) {
+	configList, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := startDoHResolverWithAlias(t, cloudflareECHConfig, true)
+	defer server.Close()
+
+	list, ttl, answered := lookupECHViaDoH(context.Background(), "relay.example.com", dohResolver{
+		name:     "test",
+		endpoint: server.URL,
+	})
+	if !answered || string(list) != string(configList) {
+		t.Fatalf("DoH alias lookup: answered=%v config_bytes=%d, want %d", answered, len(list), len(configList))
+	}
+	if ttl != 42*time.Second {
+		t.Fatalf("DoH alias TTL = %v, want 42s", ttl)
+	}
+}
+
+func TestDiscoveryUsesGlobalDoHWhenSystemDNSHasNoECH(t *testing.T) {
+	resetECHState(t)
+	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) {
+		return nil, 0, true
+	})
+	server := startDoHResolver(t, cloudflareECHConfig)
+	defer server.Close()
+	restoreDoHResolvers(t, []dohResolver{{name: "test", endpoint: server.URL}})
+
+	found := discoverECHConfigList(context.Background(), "relay.example.com", zerolog.Nop())
+	if found.source != "doh:test" || len(found.list) == 0 {
+		t.Fatalf("discovery source=%q config_bytes=%d", found.source, len(found.list))
+	}
+}
+
+func TestDiscoveryRunsDoHAlongsideSystemDNS(t *testing.T) {
+	resetECHState(t)
+	systemStarted := make(chan struct{})
+	systemCanceled := make(chan struct{})
+	restoreSystemLookup(t, func(ctx context.Context, _ string) ([]byte, time.Duration, bool) {
+		close(systemStarted)
+		<-ctx.Done()
+		close(systemCanceled)
+		return nil, 0, false
+	})
+	server := startDoHResolver(t, cloudflareECHConfig)
+	defer server.Close()
+	restoreDoHResolvers(t, []dohResolver{{name: "test", endpoint: server.URL}})
+
+	found := discoverECHConfigList(context.Background(), "relay.example.com", zerolog.Nop())
+	if found.source != "doh:test" || len(found.list) == 0 {
+		t.Fatalf("discovery source=%q config_bytes=%d", found.source, len(found.list))
+	}
+	select {
+	case <-systemStarted:
+	case <-time.After(time.Second):
+		t.Fatal("system DNS lookup did not start")
+	}
+	select {
+	case <-systemCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("system DNS lookup was not canceled after DoH succeeded")
 	}
 }
 
@@ -387,8 +580,20 @@ func (e echoErr) Error() string { return string(e) }
 func restoreSystemLookup(t *testing.T, lookup func(context.Context, string) ([]byte, time.Duration, bool)) {
 	t.Helper()
 	previous := echSystemLookup
+	previousResolvers := dohResolversForLookup
 	echSystemLookup = lookup
-	t.Cleanup(func() { echSystemLookup = previous })
+	dohResolversForLookup = func() []dohResolver { return nil }
+	t.Cleanup(func() {
+		echSystemLookup = previous
+		dohResolversForLookup = previousResolvers
+	})
+}
+
+func restoreDoHResolvers(t *testing.T, resolvers []dohResolver) {
+	t.Helper()
+	previous := dohResolversForLookup
+	dohResolversForLookup = func() []dohResolver { return append([]dohResolver(nil), resolvers...) }
+	t.Cleanup(func() { dohResolversForLookup = previous })
 }
 
 // A connection to an IP literal must not run the discovery walk: it would

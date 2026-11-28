@@ -2,19 +2,22 @@
 //
 // A client that offers ECH hides the relay hostname from the TLS ClientHello,
 // which is what keeps the connection alive on networks that block specific
-// hostnames by SNI. Because that network behaviour is exactly when the ECH
-// config is hardest to fetch, discovery reads the host's HTTPS DNS record
-// through the operating system's configured resolvers. A user can pin a config
-// with --ech-config. Nothing is written to disk.
+// hostnames by SNI. Discovery checks the operating system's DNS resolvers and
+// globally operated DNS-over-HTTPS resolvers in parallel. A user can pin a
+// config with --ech-config. Nothing is written to disk.
 package ech
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -67,26 +70,46 @@ func ParseConfigList(value string) ([]byte, error) {
 	return nil, errors.New("ech config must be a base64 ECHConfigList (or @file containing one)")
 }
 
-// echSystemLookup and systemDNSServers are swapped in tests.
+// echSystemLookup, systemDNSServers, and dohResolversForLookup are swapped in tests.
 var (
-	echSystemLookup  = lookupECHViaSystemDNS
-	systemDNSServers = configuredDNSServers
-	maxCNAMEHops     = 8
-	// systemDNSNames bounds how many names from a CNAME chain the system
-	// resolver is asked about, because zones rotate the chain between queries.
-	systemDNSNames = 6
-	// systemDNSPasses bounds how many times the walk restarts from the
-	// original name, catching a rotation that puts the record back in view.
-	systemDNSPasses = 2
-	// DNS discovery must not hold up the connection when the system resolver
-	// has no ECH record.
-	systemDNSBudget = 2 * time.Second
-	discoveryBudget = 2 * time.Second
-	// dnsQueryTimeout bounds a single query.
-	dnsQueryTimeout = time.Second
-	// maxDNSServers caps how many resolvers one walk asks.
-	maxDNSServers = 6
+	echSystemLookup       = lookupECHViaSystemDNS
+	systemDNSServers      = configuredDNSServers
+	dohResolversForLookup = configuredDoHResolvers
+	maxCNAMEHops          = 8
+	discoveryNames        = 6
+	discoveryPasses       = 2
+	systemDNSBudget       = 2 * time.Second
+	discoveryBudget       = 3 * time.Second
+	dnsQueryTimeout       = 1500 * time.Millisecond
+	maxDNSServers         = 6
+	maxDoHResolvers       = 8
 )
+
+const maxDNSMessageSize = 65535
+
+type dohResolver struct {
+	name     string
+	endpoint string
+}
+
+var defaultDoHResolvers = []dohResolver{
+	{name: "cloudflare", endpoint: "https://cloudflare-dns.com/dns-query"},
+	{name: "google", endpoint: "https://dns.google/dns-query"},
+	{name: "quad9", endpoint: "https://dns.quad9.net/dns-query"},
+}
+
+var dohHTTPClient = &http.Client{
+	Timeout: dnsQueryTimeout,
+	CheckRedirect: func(request *http.Request, via []*http.Request) error {
+		if request.URL.Scheme != "https" {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 3 {
+			return errors.New("too many DoH redirects")
+		}
+		return nil
+	},
+}
 
 const (
 	echCacheMinTTL  = time.Minute
@@ -104,7 +127,7 @@ var (
 	echCache   = map[string]cacheEntry{}
 )
 
-// discoverySources names the source that produced a config, for logging.
+// discovery records the ECH config and resolver that produced it.
 type discovery struct {
 	list   []byte
 	source string
@@ -155,20 +178,62 @@ func echConfigListFor(ctx context.Context, host string, log zerolog.Logger) []by
 	return found.list
 }
 
-// discoverECHConfigList reads the ECH configuration published for this host
-// through the operating system's DNS resolvers.
+// discoverECHConfigList races the system resolver against a global pool of DoH
+// resolvers. No country-specific resolver is preferred; the first valid ECH
+// result wins and cancels the remaining lookups.
 func discoverECHConfigList(ctx context.Context, host string, log zerolog.Logger) discovery {
 	if entry, ok := cachedEntry(host); ok {
 		return discovery{list: entry, source: "cache"}
 	}
 
-	list, ttl, answered := echSystemLookup(ctx, host)
-	if len(list) > 0 {
-		return discovery{list: list, source: "system-dns", ttl: ttl}
+	type lookupSource struct {
+		name string
+		fn   func(context.Context, string) ([]byte, time.Duration, bool)
+	}
+	sources := []lookupSource{{name: "system-dns", fn: echSystemLookup}}
+	for _, resolver := range dohResolversForLookup() {
+		resolver := resolver
+		sources = append(sources, lookupSource{
+			name: "doh:" + resolver.name,
+			fn: func(ctx context.Context, host string) ([]byte, time.Duration, bool) {
+				return lookupECHViaDoH(ctx, host, resolver)
+			},
+		})
 	}
 
-	if answered {
-		log.Trace().Str("host", host).Msg("Relay host publishes no ECH config")
+	type lookupResult struct {
+		source   string
+		list     []byte
+		ttl      time.Duration
+		answered bool
+	}
+	lookupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan lookupResult, len(sources))
+	for _, source := range sources {
+		source := source
+		go func() {
+			list, ttl, answered := source.fn(lookupCtx, host)
+			results <- lookupResult{source: source.name, list: list, ttl: ttl, answered: answered}
+		}()
+	}
+
+	answeredAny := false
+	for remaining := len(sources); remaining > 0; remaining-- {
+		select {
+		case result := <-results:
+			answeredAny = answeredAny || result.answered
+			if len(result.list) > 0 {
+				cancel()
+				return discovery{list: result.list, source: result.source, ttl: result.ttl}
+			}
+		case <-ctx.Done():
+			return discovery{}
+		}
+	}
+
+	if answeredAny {
+		log.Trace().Str("host", host).Msg("DNS resolvers answered but did not publish an ECH config")
 	}
 	return discovery{}
 }
@@ -184,8 +249,7 @@ func cachedEntry(host string) ([]byte, bool) {
 }
 
 // lookupECHViaSystemDNS queries the operating system's configured resolvers for
-// the host's HTTPS record and follows CNAME chains. answered reports whether a
-// resolver replied at all.
+// the host's HTTPS record and follows CNAME and HTTPS AliasMode chains.
 func lookupECHViaSystemDNS(ctx context.Context, host string) (list []byte, ttl time.Duration, answered bool) {
 	servers := dnsServers()
 	if len(servers) == 0 {
@@ -193,18 +257,31 @@ func lookupECHViaSystemDNS(ctx context.Context, host string) (list []byte, ttl t
 	}
 	ctx, cancel := context.WithTimeout(ctx, systemDNSBudget)
 	defer cancel()
+	return lookupECHWithResolver(ctx, host, func(ctx context.Context, name string) ([]byte, time.Duration, bool, []string) {
+		return queryHTTPSName(ctx, servers, name)
+	})
+}
 
-	// Providers disagree about which name in a CNAME chain carries the HTTPS
-	// record, and zones rotate their chains between queries. Ask about the
-	// original name and about every name the chain mentions.
+// lookupECHViaDoH queries one DNS-over-HTTPS resolver for the host's HTTPS
+// record and follows aliases within that resolver's DNS view.
+func lookupECHViaDoH(ctx context.Context, host string, resolver dohResolver) (list []byte, ttl time.Duration, answered bool) {
+	return lookupECHWithResolver(ctx, host, func(ctx context.Context, name string) ([]byte, time.Duration, bool, []string) {
+		return queryHTTPSNameDoH(ctx, resolver.endpoint, name)
+	})
+}
+
+func lookupECHWithResolver(ctx context.Context, host string, query func(context.Context, string) ([]byte, time.Duration, bool, []string)) (list []byte, ttl time.Duration, answered bool) {
 	answeredAny := false
-	for pass := 0; pass < systemDNSPasses; pass++ {
+	for pass := 0; pass < discoveryPasses; pass++ {
 		queue := []string{dns.Fqdn(host)}
 		seen := map[string]bool{queue[0]: true}
-		for len(queue) > 0 && len(seen) <= systemDNSNames {
+		for len(queue) > 0 && len(seen) <= discoveryNames {
+			if ctx.Err() != nil {
+				return nil, 0, answeredAny
+			}
 			name := queue[0]
 			queue = queue[1:]
-			list, ttl, answered, targets := queryHTTPSName(ctx, servers, name)
+			list, ttl, answered, targets := query(ctx, name)
 			if answered {
 				answeredAny = true
 			}
@@ -231,52 +308,184 @@ func dnsServers() []string {
 	return servers
 }
 
-// queryHTTPSName asks each resolver in turn for one name, following the name's
-// own CNAME chain. It returns the ECH config, the TTL, whether any resolver
-// answered, and the CNAME targets seen along the way.
+func configuredDoHResolvers() []dohResolver {
+	resolvers := append([]dohResolver(nil), defaultDoHResolvers...)
+	seen := make(map[string]bool, len(resolvers))
+	for _, resolver := range resolvers {
+		seen[resolver.endpoint] = true
+	}
+	for _, raw := range strings.Split(os.Getenv("LINKSOCKS_ECH_DOH"), ",") {
+		endpoint := strings.TrimSpace(raw)
+		if endpoint == "" {
+			continue
+		}
+		parsed, err := url.Parse(endpoint)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
+			continue
+		}
+		endpoint = parsed.String()
+		if seen[endpoint] {
+			continue
+		}
+		seen[endpoint] = true
+		resolvers = append(resolvers, dohResolver{name: parsed.Host, endpoint: endpoint})
+		if len(resolvers) >= maxDoHResolvers {
+			break
+		}
+	}
+	return resolvers
+}
+
+// queryHTTPSName asks the configured DNS servers for one name. It retries a
+// truncated UDP response over TCP. Alias chains are followed by the discovery walk.
 func queryHTTPSName(ctx context.Context, servers []string, host string) ([]byte, time.Duration, bool, []string) {
-	client := &dns.Client{Timeout: dnsQueryTimeout}
-	answered := false
-	var targets []string
-	name := host
-	for hop := 0; hop < maxCNAMEHops; hop++ {
-		message := new(dns.Msg)
-		message.SetQuestion(name, dns.TypeHTTPS)
-		var response *dns.Msg
+	exchange := func(ctx context.Context, message *dns.Msg) (*dns.Msg, error) {
+		var lastErr error
 		for _, server := range servers {
-			if ctx.Err() != nil {
-				return nil, 0, answered, targets
-			}
+			client := &dns.Client{Timeout: dnsQueryTimeout}
 			reply, _, err := client.ExchangeContext(ctx, message, server)
-			// A truncated answer means the resolver wants TCP.
 			if reply != nil && reply.Truncated {
 				tcpClient := &dns.Client{Net: "tcp", Timeout: dnsQueryTimeout}
-				if reply, _, err := tcpClient.ExchangeContext(ctx, message, server); err == nil && reply != nil && !reply.Truncated && reply.Rcode == dns.RcodeSuccess {
-					response = reply
-					break
+				tcpReply, _, tcpErr := tcpClient.ExchangeContext(ctx, message, server)
+				if tcpErr == nil && tcpReply != nil && !tcpReply.Truncated && tcpReply.Rcode == dns.RcodeSuccess {
+					return tcpReply, nil
+				}
+				if tcpErr != nil {
+					lastErr = tcpErr
+				} else {
+					lastErr = errors.New("truncated DNS response over TCP")
 				}
 				continue
 			}
 			if err == nil && reply != nil && reply.Rcode == dns.RcodeSuccess {
-				response = reply
-				break
+				return reply, nil
+			}
+			if err != nil {
+				lastErr = err
+			} else if reply != nil {
+				lastErr = fmt.Errorf("DNS response code %d", reply.Rcode)
 			}
 		}
-		if response == nil {
+		if lastErr == nil {
+			lastErr = errors.New("no DNS resolver answered")
+		}
+		return nil, lastErr
+	}
+	return queryHTTPSNameWith(ctx, host, exchange)
+}
+
+func queryHTTPSNameDoH(ctx context.Context, endpoint, host string) ([]byte, time.Duration, bool, []string) {
+	return queryHTTPSNameWith(ctx, host, func(ctx context.Context, message *dns.Msg) (*dns.Msg, error) {
+		return exchangeDoH(ctx, endpoint, message)
+	})
+}
+
+func queryHTTPSNameWith(ctx context.Context, host string, exchange func(context.Context, *dns.Msg) (*dns.Msg, error)) ([]byte, time.Duration, bool, []string) {
+	answered := false
+	var targets []string
+	var chainTTL time.Duration
+	hasChainTTL := false
+	name := dns.Fqdn(host)
+	for hop := 0; hop < maxCNAMEHops; hop++ {
+		if ctx.Err() != nil {
+			return nil, 0, answered, targets
+		}
+		message := new(dns.Msg)
+		message.SetQuestion(name, dns.TypeHTTPS)
+		response, err := exchange(ctx, message)
+		if err != nil || response == nil || response.Rcode != dns.RcodeSuccess {
 			return nil, 0, answered, targets
 		}
 		answered = true
 		targets = append(targets, cnameTargets(response.Answer)...)
+		targets = append(targets, httpsAliasTargets(response.Answer)...)
+		if ttl, ok := minimumRecordTTL(response.Answer); ok && (!hasChainTTL || ttl < chainTTL) {
+			chainTTL = ttl
+			hasChainTTL = true
+		}
 		if list, ttl := echFromRecords(response.Answer); len(list) > 0 {
+			if hasChainTTL && (ttl <= 0 || chainTTL < ttl) {
+				ttl = chainTTL
+			}
 			return list, ttl, true, targets
 		}
 		next, ok := lastCNAMETarget(response.Answer)
 		if !ok {
+			next, ok = lastHTTPSAliasTarget(response.Answer)
+		}
+		if !ok {
 			return nil, 0, answered, targets
 		}
-		name = next
+		name = dns.Fqdn(next)
 	}
 	return nil, 0, answered, targets
+}
+
+func exchangeDoH(ctx context.Context, endpoint string, message *dns.Msg) (*dns.Msg, error) {
+	payload, err := message.Pack()
+	if err != nil {
+		return nil, fmt.Errorf("encode DoH query: %w", err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("create DoH request: %w", err)
+	}
+	request.Header.Set("Accept", "application/dns-message")
+	request.Header.Set("Content-Type", "application/dns-message")
+	response, err := dohHTTPClient.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("DoH request to %s: %w", endpoint, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("DoH request to %s returned HTTP %d", endpoint, response.StatusCode)
+	}
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	if contentType != "" && contentType != "application/dns-message" {
+		return nil, fmt.Errorf("DoH request to %s returned content type %q", endpoint, contentType)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxDNSMessageSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read DoH response from %s: %w", endpoint, err)
+	}
+	if len(body) == 0 || len(body) > maxDNSMessageSize {
+		return nil, fmt.Errorf("DoH response from %s has invalid size %d", endpoint, len(body))
+	}
+	reply := new(dns.Msg)
+	if err := reply.Unpack(body); err != nil {
+		return nil, fmt.Errorf("decode DoH response from %s: %w", endpoint, err)
+	}
+	questionMatches := len(reply.Question) == 1 && len(message.Question) == 1 &&
+		strings.EqualFold(reply.Question[0].Name, message.Question[0].Name) &&
+		reply.Question[0].Qtype == message.Question[0].Qtype &&
+		reply.Question[0].Qclass == message.Question[0].Qclass
+	if reply.Id != message.Id || !reply.Response || !questionMatches {
+		return nil, fmt.Errorf("DoH response from %s does not match the query", endpoint)
+	}
+	return reply, nil
+}
+
+func minimumRecordTTL(records []dns.RR) (time.Duration, bool) {
+	var ttl uint32
+	found := false
+	for _, record := range records {
+		switch rr := record.(type) {
+		case *dns.CNAME:
+			if !found || rr.Hdr.Ttl < ttl {
+				ttl = rr.Hdr.Ttl
+				found = true
+			}
+		case *dns.HTTPS:
+			if !found || rr.Hdr.Ttl < ttl {
+				ttl = rr.Hdr.Ttl
+				found = true
+			}
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	return time.Duration(ttl) * time.Second, true
 }
 
 // cnameTargets lists every CNAME target in an answer.
@@ -301,6 +510,50 @@ func lastCNAMETarget(records []dns.RR) (string, bool) {
 	return target, target != ""
 }
 
+func httpsAliasTargets(records []dns.RR) []string {
+	var targets []string
+	for _, record := range records {
+		https, ok := record.(*dns.HTTPS)
+		if ok && https.Priority == 0 && https.Target != "." {
+			targets = append(targets, https.Target)
+		}
+	}
+	return targets
+}
+
+func lastHTTPSAliasTarget(records []dns.RR) (string, bool) {
+	target := ""
+	for _, record := range records {
+		https, ok := record.(*dns.HTTPS)
+		if ok && https.Priority == 0 && https.Target != "." {
+			target = https.Target
+		}
+	}
+	return target, target != ""
+}
+
+func validECHConfigList(list []byte) bool {
+	if len(list) < 6 {
+		return false
+	}
+	listLength := int(list[0])<<8 | int(list[1])
+	if listLength != len(list)-2 {
+		return false
+	}
+	for offset := 2; offset < len(list); {
+		if len(list)-offset < 4 {
+			return false
+		}
+		configLength := int(list[offset+2])<<8 | int(list[offset+3])
+		offset += 4
+		if configLength == 0 || configLength > len(list)-offset {
+			return false
+		}
+		offset += configLength
+	}
+	return true
+}
+
 // echFromRecords extracts the ECH config list from HTTPS records in an answer.
 func echFromRecords(records []dns.RR) ([]byte, time.Duration) {
 	for _, record := range records {
@@ -309,7 +562,7 @@ func echFromRecords(records []dns.RR) ([]byte, time.Duration) {
 			continue
 		}
 		for _, value := range https.Value {
-			if ech, ok := value.(*dns.SVCBECHConfig); ok && len(ech.ECH) > 0 {
+			if ech, ok := value.(*dns.SVCBECHConfig); ok && validECHConfigList(ech.ECH) {
 				return ech.ECH, time.Duration(https.Hdr.Ttl) * time.Second
 			}
 		}

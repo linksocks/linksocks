@@ -30,7 +30,7 @@ LinkSocks 允许您在 Web 应用防火墙（WAF）保护下安全地提供 SOCK
 7. 支持 SOCKS5 上的 IPv6
 8. 支持 SOCKS5 上的 UDP
 9. Zone 虚拟 IPv4 网络：默认在本机运行 SOCKS5 代理，`--vlan` 可改用二层 TAP 网卡（Linux，或装有 TAP-Windows6 的 Windows）
-10. 默认启用 Encrypted Client Hello：目标域名的 HTTPS DNS 记录提供 ECH 配置时，TLS ClientHello 不暴露目标主机名。也可用 `--ech-config` 固定配置；不会写入磁盘
+10. 默认启用 Encrypted Client Hello：自动通过系统 DNS 和全球公共 DoH 解析器发现 HTTPS DNS 记录中的 ECH 配置，支持 CNAME 与 HTTPS AliasMode 链。也可用 `--ech-config` 固定配置
 
 ## 潜在应用场景
 

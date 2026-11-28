@@ -183,21 +183,23 @@ These flags can also be provided as environment variables (handy for Docker / Co
 | `LINKSOCKS_UPSTREAM_PROXY` | `--upstream-proxy` |
 | `LINKSOCKS_ECH` | `--ech` |
 | `LINKSOCKS_ECH_CONFIG` | `--ech-config` |
+| `LINKSOCKS_ECH_DOH` | Additional HTTPS DoH resolver URLs, comma-separated |
 | `LINKSOCKS_FASTOPEN` | `--fast-open` |
 
 ### Encrypted Client Hello
 
-The client looks up the `ech` parameter in the relay hostname's HTTPS DNS
-record, following CNAMEs through the operating system's configured DNS
-resolvers. Redirects are looked up separately for each hostname. Configs are
-cached per hostname in memory; nothing is written to disk. Windows uses the
-DNS servers configured on its active network adapters. LinkSocks does not
-query public DNS services or relay HTTP endpoints for ECH configs.
+The client looks up the `ech` parameter in HTTPS DNS (Type 65) records using
+its system resolver and a global DoH pool (Cloudflare, Google Public DNS and
+Quad9) in parallel. Each resolver's CNAME and HTTPS AliasMode chain is followed
+independently; the first available ECH config wins. Redirect targets are
+looked up separately, and configs are cached per hostname in memory. Windows
+uses DNS servers from active network adapters; Unix systems read
+`/etc/resolv.conf`. Additional HTTPS DoH endpoints can be appended with the
+comma-separated `LINKSOCKS_ECH_DOH` environment variable. `--ech-config` pins a
+config and skips discovery.
 
-When no config is found, the connection uses TLS without ECH and the relay
-hostname remains visible. If your DNS provider publishes an ECH config but your
-system resolver does not return it, provide the current config with
-`--ech-config`. `--ech off` disables ECH.
+When no config is found, auto mode connects without ECH and the relay hostname
+remains visible. `--ech off` disables ECH.
 
 ## Upstream Proxy Format
 
