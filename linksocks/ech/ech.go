@@ -76,8 +76,6 @@ var (
 	systemDNSServers      = configuredDNSServers
 	dohResolversForLookup = configuredDoHResolvers
 	maxCNAMEHops          = 8
-	discoveryNames        = 6
-	discoveryPasses       = 2
 	systemDNSBudget       = 2 * time.Second
 	discoveryBudget       = 3 * time.Second
 	dnsQueryTimeout       = 1500 * time.Millisecond
@@ -132,6 +130,14 @@ type discovery struct {
 	list   []byte
 	source string
 	ttl    time.Duration
+	reason string
+}
+
+type lookupResult struct {
+	list     []byte
+	ttl      time.Duration
+	answered bool
+	reason   string
 }
 
 // echConfigListFor returns the serialized ECHConfigList published for host, or
@@ -166,7 +172,7 @@ func echConfigListFor(ctx context.Context, host string, log zerolog.Logger) []by
 
 	switch {
 	case len(found.list) == 0:
-		log.Trace().Str("host", host).Msg("No ECH config found for the relay host")
+		log.Warn().Str("host", host).Str("reason", found.reason).Msg("No ECH config found for the relay host")
 	case found.source == "":
 		log.Debug().Str("host", host).Int("config_bytes", len(found.list)).Msg("Using Encrypted Client Hello for the relay connection")
 	default:
@@ -188,56 +194,111 @@ func discoverECHConfigList(ctx context.Context, host string, log zerolog.Logger)
 
 	type lookupSource struct {
 		name string
-		fn   func(context.Context, string) ([]byte, time.Duration, bool)
+		fn   func(context.Context, string) lookupResult
 	}
-	sources := []lookupSource{{name: "system-dns", fn: echSystemLookup}}
+	sources := []lookupSource{{
+		name: "system-dns",
+		fn: func(ctx context.Context, host string) lookupResult {
+			list, ttl, answered := echSystemLookup(ctx, host)
+			result := lookupResult{list: list, ttl: ttl, answered: answered}
+			switch {
+			case len(list) > 0:
+			case ctx.Err() != nil:
+				result.reason = ctx.Err().Error()
+			case len(dnsServers()) == 0:
+				result.reason = "no DNS servers are configured on active network adapters"
+			case answered:
+				result.reason = "system DNS returned HTTPS records without a valid ECH parameter"
+			default:
+				result.reason = fmt.Sprintf("system DNS query failed or timed out (servers: %s)", strings.Join(dnsServers(), ", "))
+			}
+			return result
+		},
+	}}
 	for _, resolver := range dohResolversForLookup() {
 		resolver := resolver
 		sources = append(sources, lookupSource{
 			name: "doh:" + resolver.name,
-			fn: func(ctx context.Context, host string) ([]byte, time.Duration, bool) {
-				return lookupECHViaDoH(ctx, host, resolver)
+			fn: func(ctx context.Context, host string) lookupResult {
+				return lookupECHViaDoHResult(ctx, host, resolver)
 			},
 		})
 	}
 
-	type lookupResult struct {
-		source   string
-		list     []byte
-		ttl      time.Duration
-		answered bool
+	type sourceResult struct {
+		source string
+		result lookupResult
 	}
 	lookupCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan lookupResult, len(sources))
+	results := make(chan sourceResult, len(sources))
 	for _, source := range sources {
 		source := source
 		go func() {
-			list, ttl, answered := source.fn(lookupCtx, host)
-			results <- lookupResult{source: source.name, list: list, ttl: ttl, answered: answered}
+			results <- sourceResult{source: source.name, result: source.fn(lookupCtx, host)}
 		}()
 	}
 
+	log.Debug().Str("host", host).Dur("budget", discoveryBudget).
+		Str("doh_proxy", dohProxyDescription()).
+		Strs("resolvers", func() []string {
+			names := make([]string, 0, len(sources))
+			for _, source := range sources {
+				names = append(names, source.name)
+			}
+			return names
+		}()).Msg("Starting ECH discovery")
+
 	answeredAny := false
+	completed := 0
 	for remaining := len(sources); remaining > 0; remaining-- {
 		select {
 		case result := <-results:
-			answeredAny = answeredAny || result.answered
-			if len(result.list) > 0 {
+			completed++
+			answeredAny = answeredAny || result.result.answered
+			if len(result.result.list) > 0 {
 				cancel()
-				return discovery{list: result.list, source: result.source, ttl: result.ttl}
+				log.Debug().Str("host", host).Str("resolver", result.source).
+					Int("config_bytes", len(result.result.list)).Dur("ttl", result.result.ttl).
+					Msg("ECH config discovered")
+				return discovery{list: result.result.list, source: result.source, ttl: result.result.ttl}
 			}
+			log.Debug().Str("host", host).Str("resolver", result.source).
+				Bool("dns_answered", result.result.answered).Str("reason", result.result.reason).
+				Msg("ECH discovery source returned no config")
 		case <-ctx.Done():
-			return discovery{}
+			cancel()
+			drainTimer := time.NewTimer(250 * time.Millisecond)
+			drainExpired := false
+			for completed < len(sources) && !drainExpired {
+				select {
+				case result := <-results:
+					completed++
+					log.Debug().Str("host", host).Str("resolver", result.source).
+						Bool("dns_answered", result.result.answered).Str("reason", result.result.reason).
+						Msg("ECH discovery source returned no config")
+				case <-drainTimer.C:
+					drainExpired = true
+				}
+			}
+			if !drainTimer.Stop() {
+				select {
+				case <-drainTimer.C:
+				default:
+				}
+			}
+			reason := fmt.Sprintf("discovery deadline exceeded after %s (%d/%d sources completed)", discoveryBudget, completed, len(sources))
+			log.Warn().Str("host", host).Str("reason", reason).Msg("ECH discovery timed out")
+			return discovery{reason: reason}
 		}
 	}
 
+	reason := "all DNS sources completed without a valid ECH config"
 	if answeredAny {
-		log.Trace().Str("host", host).Msg("DNS resolvers answered but did not publish an ECH config")
+		reason = "DNS queries succeeded, but no resolver published a valid ECH config"
 	}
-	return discovery{}
+	return discovery{reason: reason}
 }
-
 func cachedEntry(host string) ([]byte, bool) {
 	echCacheMu.Lock()
 	defer echCacheMu.Unlock()
@@ -265,39 +326,40 @@ func lookupECHViaSystemDNS(ctx context.Context, host string) (list []byte, ttl t
 // lookupECHViaDoH queries one DNS-over-HTTPS resolver for the host's HTTPS
 // record and follows aliases within that resolver's DNS view.
 func lookupECHViaDoH(ctx context.Context, host string, resolver dohResolver) (list []byte, ttl time.Duration, answered bool) {
-	return lookupECHWithResolver(ctx, host, func(ctx context.Context, name string) ([]byte, time.Duration, bool, []string) {
-		return queryHTTPSNameDoH(ctx, resolver.endpoint, name)
+	result := lookupECHViaDoHResult(ctx, host, resolver)
+	return result.list, result.ttl, result.answered
+}
+
+func lookupECHViaDoHResult(ctx context.Context, host string, resolver dohResolver) lookupResult {
+	var failures []string
+	list, ttl, answered := lookupECHWithResolver(ctx, host, func(ctx context.Context, name string) ([]byte, time.Duration, bool, []string) {
+		return queryHTTPSNameDoHWithObserver(ctx, resolver.endpoint, name, func(query string, err error) {
+			failures = append(failures, fmt.Sprintf("%s: %v", query, err))
+		})
 	})
+	result := lookupResult{list: list, ttl: ttl, answered: answered}
+	if len(list) > 0 {
+		return result
+	}
+	switch {
+	case ctx.Err() != nil:
+		result.reason = ctx.Err().Error()
+	case len(failures) > 0:
+		result.reason = fmt.Sprintf("%s (DoH proxy: %s)", strings.Join(failures, "; "), dohProxyDescription())
+	case answered:
+		result.reason = "DNS answered successfully, but HTTPS records contained no structurally valid ECH parameter"
+	default:
+		result.reason = "DoH resolver returned no successful DNS response"
+	}
+	return result
 }
 
 func lookupECHWithResolver(ctx context.Context, host string, query func(context.Context, string) ([]byte, time.Duration, bool, []string)) (list []byte, ttl time.Duration, answered bool) {
-	answeredAny := false
-	for pass := 0; pass < discoveryPasses; pass++ {
-		queue := []string{dns.Fqdn(host)}
-		seen := map[string]bool{queue[0]: true}
-		for len(queue) > 0 && len(seen) <= discoveryNames {
-			if ctx.Err() != nil {
-				return nil, 0, answeredAny
-			}
-			name := queue[0]
-			queue = queue[1:]
-			list, ttl, answered, targets := query(ctx, name)
-			if answered {
-				answeredAny = true
-			}
-			if len(list) > 0 {
-				return list, ttl, true
-			}
-			for _, target := range targets {
-				target = dns.Fqdn(target)
-				if !seen[target] {
-					seen[target] = true
-					queue = append(queue, target)
-				}
-			}
-		}
+	if ctx.Err() != nil {
+		return nil, 0, false
 	}
-	return nil, 0, answeredAny
+	list, ttl, answered, _ = query(ctx, dns.Fqdn(host))
+	return list, ttl, answered
 }
 
 func dnsServers() []string {
@@ -306,6 +368,18 @@ func dnsServers() []string {
 		servers = servers[:maxDNSServers]
 	}
 	return servers
+}
+
+func dohProxyDescription() string {
+	request := &http.Request{URL: &url.URL{Scheme: "https", Host: "cloudflare-dns.com"}}
+	proxyURL, err := http.ProxyFromEnvironment(request)
+	if err != nil {
+		return "invalid: " + err.Error()
+	}
+	if proxyURL == nil {
+		return "direct"
+	}
+	return proxyURL.Scheme + "://" + proxyURL.Host
 }
 
 func configuredDoHResolvers() []dohResolver {
@@ -375,12 +449,20 @@ func queryHTTPSName(ctx context.Context, servers []string, host string) ([]byte,
 }
 
 func queryHTTPSNameDoH(ctx context.Context, endpoint, host string) ([]byte, time.Duration, bool, []string) {
-	return queryHTTPSNameWith(ctx, host, func(ctx context.Context, message *dns.Msg) (*dns.Msg, error) {
+	return queryHTTPSNameDoHWithObserver(ctx, endpoint, host, nil)
+}
+
+func queryHTTPSNameDoHWithObserver(ctx context.Context, endpoint, host string, onError func(string, error)) ([]byte, time.Duration, bool, []string) {
+	return queryHTTPSNameWithObserver(ctx, host, func(ctx context.Context, message *dns.Msg) (*dns.Msg, error) {
 		return exchangeDoH(ctx, endpoint, message)
-	})
+	}, onError)
 }
 
 func queryHTTPSNameWith(ctx context.Context, host string, exchange func(context.Context, *dns.Msg) (*dns.Msg, error)) ([]byte, time.Duration, bool, []string) {
+	return queryHTTPSNameWithObserver(ctx, host, exchange, nil)
+}
+
+func queryHTTPSNameWithObserver(ctx context.Context, host string, exchange func(context.Context, *dns.Msg) (*dns.Msg, error), onError func(string, error)) ([]byte, time.Duration, bool, []string) {
 	answered := false
 	var targets []string
 	var chainTTL time.Duration
@@ -388,12 +470,24 @@ func queryHTTPSNameWith(ctx context.Context, host string, exchange func(context.
 	name := dns.Fqdn(host)
 	for hop := 0; hop < maxCNAMEHops; hop++ {
 		if ctx.Err() != nil {
+			if onError != nil {
+				onError(name, ctx.Err())
+			}
 			return nil, 0, answered, targets
 		}
 		message := new(dns.Msg)
 		message.SetQuestion(name, dns.TypeHTTPS)
 		response, err := exchange(ctx, message)
-		if err != nil || response == nil || response.Rcode != dns.RcodeSuccess {
+		if err == nil && response == nil {
+			err = errors.New("DNS exchange returned an empty response")
+		}
+		if err == nil && response.Rcode != dns.RcodeSuccess {
+			err = fmt.Errorf("DNS response code %s", dns.RcodeToString[response.Rcode])
+		}
+		if err != nil {
+			if onError != nil {
+				onError(name, err)
+			}
 			return nil, 0, answered, targets
 		}
 		answered = true

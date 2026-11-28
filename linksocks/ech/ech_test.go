@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -359,6 +360,21 @@ func TestDoHDiscoveryFollowsHTTPSAliasMode(t *testing.T) {
 	}
 	if ttl != 42*time.Second {
 		t.Fatalf("DoH alias TTL = %v, want 42s", ttl)
+	}
+}
+
+func TestDoHDiscoveryReportsHTTPFailures(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "resolver unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	result := lookupECHViaDoHResult(context.Background(), "relay.example.com", dohResolver{
+		name:     "unavailable",
+		endpoint: server.URL,
+	})
+	if result.reason == "" || !strings.Contains(result.reason, "HTTP 503") {
+		t.Fatalf("DoH failure reason = %q, want HTTP 503 detail", result.reason)
 	}
 }
 

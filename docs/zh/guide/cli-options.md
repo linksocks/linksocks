@@ -181,6 +181,8 @@ linksocks client -t my_token -u ws://localhost:8765 --direct-mode auto
 
 客户端会并行查询操作系统配置的 DNS 解析器，以及全球公共 DoH（Cloudflare、Google Public DNS、Quad9），查找 HTTPS DNS（Type 65）记录中的 `ech` 参数。每个解析器独立跟随 CNAME 与 HTTPS AliasMode 目标，找到首个可用配置后即停止其他查询。每个重定向目标单独发现，配置按域名缓存在进程内。Windows 使用活动网络适配器配置的 DNS；Unix 读取 `/etc/resolv.conf`。可通过逗号分隔的 HTTPS URL，使用 `LINKSOCKS_ECH_DOH` 追加自定义 DoH 解析器。`--ech-config` 固定配置并跳过自动发现。
 
+DoH 请求遵循 Go 的 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量；Go 不读取 curl 的 `.curlrc`。网络需要代理时，请设置相应环境变量，例如 `HTTPS_PROXY=socks5h://127.0.0.1:7890`。启动日志中的 `doh_proxy` 会显示实际采用的代理。
+
 找不到配置时，`auto` 模式会在不使用 ECH 的情况下连接，中继域名仍然可见。`--ech off` 会关闭 ECH。
 
 ## 上游代理 URL 格式

@@ -198,6 +198,11 @@ uses DNS servers from active network adapters; Unix systems read
 comma-separated `LINKSOCKS_ECH_DOH` environment variable. `--ech-config` pins a
 config and skips discovery.
 
+DoH requests honor Go's `HTTPS_PROXY` / `HTTP_PROXY` environment variables;
+Go does not read curl's `.curlrc`. If the network requires a proxy, set the
+appropriate environment variable, for example `HTTPS_PROXY=socks5h://127.0.0.1:7890`.
+The startup log field `doh_proxy` shows the proxy actually selected.
+
 When no config is found, auto mode connects without ECH and the relay hostname
 remains visible. `--ech off` disables ECH.
 
