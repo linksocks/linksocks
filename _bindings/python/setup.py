@@ -137,7 +137,7 @@ def prepare_go_sources():
     else:
         raise FileNotFoundError("Cannot find linksocks source directory")
 
-    zone_src = project_root / "zone"
+    zone_src = project_root / "linksocks" / "zone"
     if not zone_src.exists():
         raise FileNotFoundError("Cannot find zone source directory")
     zone_src_dir.mkdir(exist_ok=True)

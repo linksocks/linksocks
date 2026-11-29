@@ -45,7 +45,7 @@ def ensure_go_sources(dst: Path) -> None:
     for go_file in src_dir.glob("*.go"):
         shutil.copy2(go_file, dst / go_file.name)
 
-    zone_src = project_root / "zone"
+    zone_src = project_root / "linksocks" / "zone"
     if not zone_src.exists():
         raise RuntimeError("Cannot find zone Go sources")
     zone_dst.mkdir(parents=True, exist_ok=True)
