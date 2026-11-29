@@ -142,7 +142,9 @@ type LinkSocksClient struct {
 	directRemoteTokenID string
 	directLocalReady    bool
 
-	directRemoteSessionID       uuid.UUID
+	directRemoteSessionID uuid.UUID
+	// directPeerSelected pins this client to one peer; provider pools remain available through the relay.
+	directPeerSelected          bool
 	directRemoteCandidates      []DirectCandidate
 	directRemoteProtocolVersion byte
 	remoteProtocolVersion       byte
@@ -1521,6 +1523,15 @@ func (c *LinkSocksClient) handleDirectCapabilities(m DirectCapabilitiesMessage) 
 	}
 	peerChanged := false
 	c.directMu.Lock()
+	if c.directPeerSelected && c.directRemoteSessionID != uuid.Nil && c.directRemoteSessionID != m.SessionID {
+		selectedSession := c.directRemoteSessionID
+		c.directMu.Unlock()
+		c.log.Debug().
+			Str("selected_peer_session_id", selectedSession.String()).
+			Str("ignored_peer_session_id", m.SessionID.String()).
+			Msg("Ignoring additional direct peer")
+		return
+	}
 	if c.directRemoteSessionID != uuid.Nil && c.directRemoteSessionID != m.SessionID {
 		peerChanged = true
 	}
@@ -1534,6 +1545,7 @@ func (c *LinkSocksClient) handleDirectCapabilities(m DirectCapabilitiesMessage) 
 		c.directResetPeerStateLocked()
 	}
 	c.directRemoteSessionID = m.SessionID
+	c.directPeerSelected = true
 	c.directRemoteTokenID = m.TokenID
 	if !m.Sealed {
 		c.directRemoteCandidates = append([]DirectCandidate(nil), m.Candidates...)
@@ -1599,6 +1611,15 @@ func (c *LinkSocksClient) handleDirectRendezvous(m DirectRendezvousMessage) {
 	peerChanged := false
 	c.directMu.Lock()
 	if m.SessionID == c.directLocalSessionID {
+		if m.RemoteSessionID != uuid.Nil && c.directPeerSelected && c.directRemoteSessionID != uuid.Nil && c.directRemoteSessionID != m.RemoteSessionID {
+			selectedSession := c.directRemoteSessionID
+			c.directMu.Unlock()
+			c.log.Debug().
+				Str("selected_peer_session_id", selectedSession.String()).
+				Str("ignored_peer_session_id", m.RemoteSessionID.String()).
+				Msg("Ignoring rendezvous from additional direct peer")
+			return
+		}
 		if m.RemoteSessionID != uuid.Nil && c.directRemoteSessionID != uuid.Nil && c.directRemoteSessionID != m.RemoteSessionID {
 			peerChanged = true
 		}
@@ -1610,6 +1631,7 @@ func (c *LinkSocksClient) handleDirectRendezvous(m DirectRendezvousMessage) {
 		}
 		if m.RemoteSessionID != uuid.Nil {
 			c.directRemoteSessionID = m.RemoteSessionID
+			c.directPeerSelected = true
 		}
 		c.directRemoteCandidates = append([]DirectCandidate(nil), m.Candidates...)
 		c.directRemoteProtocolVersion = m.ProtocolVersion
@@ -2601,6 +2623,7 @@ func (c *LinkSocksClient) directResetPeerStateLocked() {
 	c.directRemoteProtocolVersion = 0
 	c.directRemotePublicKey = nil
 	c.directRemoteTokenID = ""
+	c.directPeerSelected = false
 	c.directPeerSealed = false
 	c.directSignalingKey = nil
 	c.directSignalingSess = uuid.Nil

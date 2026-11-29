@@ -27,6 +27,7 @@ func TestDirectResetPeerStateLockedClearsPairing(t *testing.T) {
 	c.directPeerReady = true
 	c.directPeerStatusSession = uuid.New()
 	c.directDegradedUntil = time.Now().Add(time.Minute)
+	c.directPeerSelected = true
 
 	c.directResetPeerStateLocked()
 
@@ -47,6 +48,64 @@ func TestDirectResetPeerStateLockedClearsPairing(t *testing.T) {
 	}
 	if c.GetRemoteProtocolVersion() != ProtocolVersion {
 		t.Fatalf("remote protocol version was cleared by direct reset")
+	}
+}
+
+func TestDirectPeerSelectionIgnoresAdditionalProviders(t *testing.T) {
+	c := NewLinkSocksClient("test", DefaultClientOption().WithLogger(zerolog.Nop()))
+	firstSession := uuid.New()
+	secondSession := uuid.New()
+	firstKey := make([]byte, 32)
+	firstKey[0] = 1
+	secondKey := make([]byte, 32)
+	secondKey[0] = 2
+
+	c.handleDirectCapabilities(DirectCapabilitiesMessage{
+		SessionID:       firstSession,
+		PublicKey:       firstKey,
+		ProtocolVersion: ProtocolVersionV2,
+		Sealed:          true,
+	})
+	c.handleDirectCapabilities(DirectCapabilitiesMessage{
+		SessionID:       secondSession,
+		PublicKey:       secondKey,
+		ProtocolVersion: ProtocolVersionV2,
+		Sealed:          true,
+	})
+
+	if c.directRemoteSessionID != firstSession {
+		t.Fatalf("selected peer session = %s, want %s", c.directRemoteSessionID, firstSession)
+	}
+	if !c.directPeerSelected {
+		t.Fatal("peer selection was not recorded")
+	}
+	if len(c.directRemotePublicKey) != len(firstKey) || c.directRemotePublicKey[0] != firstKey[0] {
+		t.Fatal("additional provider replaced the selected peer key")
+	}
+	if c.directHelloSent != firstSession {
+		t.Fatalf("hello target = %s, want %s", c.directHelloSent, firstSession)
+	}
+}
+
+func TestDirectRendezvousIgnoresAdditionalProviders(t *testing.T) {
+	c := NewLinkSocksClient("test", DefaultClientOption().WithLogger(zerolog.Nop()))
+	firstSession := uuid.New()
+	secondSession := uuid.New()
+	c.directRemoteSessionID = firstSession
+	c.directPeerSelected = true
+
+	c.handleDirectRendezvous(DirectRendezvousMessage{
+		SessionID:       c.directLocalSessionID,
+		RemoteSessionID: secondSession,
+		Candidates:      []DirectCandidate{{Addr: "192.0.2.10", Port: 54321, Kind: "srflx"}},
+		ProtocolVersion: ProtocolVersionV2,
+	})
+
+	if c.directRemoteSessionID != firstSession {
+		t.Fatalf("selected peer session = %s, want %s", c.directRemoteSessionID, firstSession)
+	}
+	if len(c.directRemoteCandidates) != 0 {
+		t.Fatal("rendezvous from an additional provider replaced selected candidates")
 	}
 }
 
