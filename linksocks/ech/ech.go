@@ -72,7 +72,7 @@ func ParseConfigList(value string) ([]byte, error) {
 
 // echSystemLookup, systemDNSServers, and dohResolversForLookup are swapped in tests.
 var (
-	echSystemLookup       = lookupECHViaSystemDNS
+	echSystemLookup       = lookupECHViaSystemDNSResult
 	systemDNSServers      = configuredDNSServers
 	dohResolversForLookup = configuredDoHResolvers
 	maxCNAMEHops          = 8
@@ -199,20 +199,7 @@ func discoverECHConfigList(ctx context.Context, host string, log zerolog.Logger)
 	sources := []lookupSource{{
 		name: "system-dns",
 		fn: func(ctx context.Context, host string) lookupResult {
-			list, ttl, answered := echSystemLookup(ctx, host)
-			result := lookupResult{list: list, ttl: ttl, answered: answered}
-			switch {
-			case len(list) > 0:
-			case ctx.Err() != nil:
-				result.reason = ctx.Err().Error()
-			case len(dnsServers()) == 0:
-				result.reason = "no DNS servers are configured on active network adapters"
-			case answered:
-				result.reason = "system DNS returned HTTPS records without a valid ECH parameter"
-			default:
-				result.reason = fmt.Sprintf("system DNS query failed or timed out (servers: %s)", strings.Join(dnsServers(), ", "))
-			}
-			return result
+			return echSystemLookup(ctx, host)
 		},
 	}}
 	for _, resolver := range dohResolversForLookup() {
@@ -309,18 +296,38 @@ func cachedEntry(host string) ([]byte, bool) {
 	return entry.list, true
 }
 
-// lookupECHViaSystemDNS queries the operating system's configured resolvers for
-// the host's HTTPS record and follows CNAME and HTTPS AliasMode chains.
+// lookupECHViaSystemDNS queries every configured resolver independently and
+// follows each resolver's own CNAME and HTTPS AliasMode chain.
 func lookupECHViaSystemDNS(ctx context.Context, host string) (list []byte, ttl time.Duration, answered bool) {
+	result := lookupECHViaSystemDNSResult(ctx, host)
+	return result.list, result.ttl, result.answered
+}
+
+func lookupECHViaSystemDNSResult(ctx context.Context, host string) lookupResult {
 	servers := dnsServers()
 	if len(servers) == 0 {
-		return nil, 0, false
+		return lookupResult{reason: "no DNS servers are configured on active network adapters"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, systemDNSBudget)
 	defer cancel()
-	return lookupECHWithResolver(ctx, host, func(ctx context.Context, name string) ([]byte, time.Duration, bool, []string) {
-		return queryHTTPSName(ctx, servers, name)
-	})
+	list, ttl, answered, paths := queryHTTPSName(ctx, servers, dns.Fqdn(host))
+	result := lookupResult{list: list, ttl: ttl, answered: answered}
+	if len(list) > 0 {
+		return result
+	}
+	switch {
+	case ctx.Err() != nil && len(paths) > 0:
+		result.reason = ctx.Err().Error() + "; resolver paths: " + strings.Join(paths, "; ")
+	case ctx.Err() != nil:
+		result.reason = ctx.Err().Error()
+	case len(paths) > 0:
+		result.reason = "no valid ECH parameter found in system DNS responses: " + strings.Join(paths, "; ")
+	case answered:
+		result.reason = "system DNS returned HTTPS records without a valid ECH parameter"
+	default:
+		result.reason = fmt.Sprintf("system DNS query failed or timed out (servers: %s)", strings.Join(servers, ", "))
+	}
+	return result
 }
 
 // lookupECHViaDoH queries one DNS-over-HTTPS resolver for the host's HTTPS
@@ -410,44 +417,87 @@ func configuredDoHResolvers() []dohResolver {
 	return resolvers
 }
 
-// queryHTTPSName asks the configured DNS servers for one name. It retries a
-// truncated UDP response over TCP. Alias chains are followed by the discovery walk.
+// queryHTTPSName asks every configured DNS server for the host's HTTPS
+// record. Each server follows its own alias chain so a stale resolver cannot
+// hide a valid ECH record published in another resolver's view.
 func queryHTTPSName(ctx context.Context, servers []string, host string) ([]byte, time.Duration, bool, []string) {
-	exchange := func(ctx context.Context, message *dns.Msg) (*dns.Msg, error) {
-		var lastErr error
-		for _, server := range servers {
-			client := &dns.Client{Timeout: dnsQueryTimeout}
-			reply, _, err := client.ExchangeContext(ctx, message, server)
-			if reply != nil && reply.Truncated {
-				tcpClient := &dns.Client{Net: "tcp", Timeout: dnsQueryTimeout}
-				tcpReply, _, tcpErr := tcpClient.ExchangeContext(ctx, message, server)
-				if tcpErr == nil && tcpReply != nil && !tcpReply.Truncated && tcpReply.Rcode == dns.RcodeSuccess {
-					return tcpReply, nil
-				}
-				if tcpErr != nil {
-					lastErr = tcpErr
-				} else {
-					lastErr = errors.New("truncated DNS response over TCP")
-				}
-				continue
-			}
-			if err == nil && reply != nil && reply.Rcode == dns.RcodeSuccess {
-				return reply, nil
-			}
-			if err != nil {
-				lastErr = err
-			} else if reply != nil {
-				lastErr = fmt.Errorf("DNS response code %d", reply.Rcode)
-			}
-		}
-		if lastErr == nil {
-			lastErr = errors.New("no DNS resolver answered")
-		}
-		return nil, lastErr
+	if len(servers) == 0 {
+		return nil, 0, false, nil
 	}
-	return queryHTTPSNameWith(ctx, host, exchange)
+	type serverResult struct {
+		server   string
+		list     []byte
+		ttl      time.Duration
+		answered bool
+		targets  []string
+		failures []string
+	}
+	lookupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan serverResult, len(servers))
+	for _, server := range servers {
+		server := server
+		go func() {
+			var failures []string
+			list, ttl, answered, targets := queryHTTPSNameWithObserver(lookupCtx, host, func(ctx context.Context, message *dns.Msg) (*dns.Msg, error) {
+				return exchangeDNSServer(ctx, server, message)
+			}, func(name string, err error) {
+				failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+			})
+			results <- serverResult{server: server, list: list, ttl: ttl, answered: answered, targets: targets, failures: failures}
+		}()
+	}
+	answeredAny := false
+	var paths []string
+	for remaining := len(servers); remaining > 0; remaining-- {
+		select {
+		case result := <-results:
+			answeredAny = answeredAny || result.answered
+			path := result.server + " aliases=[" + strings.Join(result.targets, " -> ") + "]"
+			if len(result.failures) > 0 {
+				path += " errors=[" + strings.Join(result.failures, "; ") + "]"
+			}
+			if len(result.list) > 0 {
+				cancel()
+				return result.list, result.ttl, true, append(paths, path)
+			}
+			paths = append(paths, path)
+		case <-ctx.Done():
+			cancel()
+			return nil, 0, answeredAny, paths
+		}
+	}
+	return nil, 0, answeredAny, paths
 }
 
+func exchangeDNSServer(ctx context.Context, server string, message *dns.Msg) (*dns.Msg, error) {
+	client := &dns.Client{Timeout: dnsQueryTimeout}
+	reply, _, err := client.ExchangeContext(ctx, message, server)
+	if reply != nil && reply.Truncated {
+		tcpClient := &dns.Client{Net: "tcp", Timeout: dnsQueryTimeout}
+		tcpReply, _, tcpErr := tcpClient.ExchangeContext(ctx, message, server)
+		if tcpErr != nil {
+			return nil, tcpErr
+		}
+		if tcpReply == nil || tcpReply.Truncated {
+			return nil, errors.New("truncated DNS response over TCP")
+		}
+		if tcpReply.Rcode != dns.RcodeSuccess {
+			return nil, fmt.Errorf("DNS response code %s", dns.RcodeToString[tcpReply.Rcode])
+		}
+		return tcpReply, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if reply == nil {
+		return nil, errors.New("DNS exchange returned an empty response")
+	}
+	if reply.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("DNS response code %s", dns.RcodeToString[reply.Rcode])
+	}
+	return reply, nil
+}
 func queryHTTPSNameDoH(ctx context.Context, endpoint, host string) ([]byte, time.Duration, bool, []string) {
 	return queryHTTPSNameDoHWithObserver(ctx, endpoint, host, nil)
 }

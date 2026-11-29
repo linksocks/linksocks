@@ -157,6 +157,40 @@ func startChainResolver(t *testing.T, echConfig string) string {
 	return packetConn.LocalAddr().String()
 }
 
+func startResolverWithECHChain(t *testing.T, target, echConfig string) string {
+	t.Helper()
+	packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		reply := new(dns.Msg)
+		reply.SetReply(r)
+		name := r.Question[0].Name
+		switch name {
+		case "relay.example.com.":
+			reply.Answer = []dns.RR{&dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Ttl: 42}, Target: dns.Fqdn(target)}}
+		case dns.Fqdn(target):
+			var recordText string
+			if echConfig == "" {
+				recordText = target + ` 60 IN HTTPS 1 . alpn="h2"`
+			} else {
+				recordText = target + ` 60 IN HTTPS 1 . alpn="h2" ech="` + echConfig + `"`
+			}
+			record, err := dns.NewRR(recordText)
+			if err == nil {
+				reply.Answer = []dns.RR{record}
+			}
+		default:
+			reply.Rcode = dns.RcodeNameError
+		}
+		_ = w.WriteMsg(reply)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	t.Cleanup(func() { _ = server.Shutdown() })
+	return packetConn.LocalAddr().String()
+}
+
 func startDoHResolver(t *testing.T, echConfig string) *httptest.Server {
 	return startDoHResolverWithAlias(t, echConfig, false)
 }
@@ -237,6 +271,23 @@ func TestSystemDNSFollowsCNAMEChain(t *testing.T) {
 	}
 	if string(list) != string(raw) {
 		t.Fatalf("followed chain returned %d bytes, want %d", len(list), len(raw))
+	}
+}
+
+func TestSystemDNSTriesOtherResolversWhenFirstHasNoECH(t *testing.T) {
+	raw, err := base64.StdEncoding.DecodeString(cloudflareECHConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleResolver := startResolverWithECHChain(t, "stale.example.net.", "")
+	currentResolver := startResolverWithECHChain(t, "edge.example.net.", cloudflareECHConfig)
+
+	list, _, answered, paths := queryHTTPSName(context.Background(), []string{staleResolver, currentResolver}, "relay.example.com")
+	if !answered {
+		t.Fatal("the DNS walk reported no answer")
+	}
+	if string(list) != string(raw) {
+		t.Fatalf("resolver fallback returned %d bytes, want %d; paths=%v", len(list), len(raw), paths)
 	}
 }
 
@@ -380,8 +431,8 @@ func TestDoHDiscoveryReportsHTTPFailures(t *testing.T) {
 
 func TestDiscoveryUsesGlobalDoHWhenSystemDNSHasNoECH(t *testing.T) {
 	resetECHState(t)
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) {
-		return nil, 0, true
+	restoreSystemLookup(t, func(context.Context, string) lookupResult {
+		return lookupResult{answered: true}
 	})
 	server := startDoHResolver(t, cloudflareECHConfig)
 	defer server.Close()
@@ -397,11 +448,11 @@ func TestDiscoveryRunsDoHAlongsideSystemDNS(t *testing.T) {
 	resetECHState(t)
 	systemStarted := make(chan struct{})
 	systemCanceled := make(chan struct{})
-	restoreSystemLookup(t, func(ctx context.Context, _ string) ([]byte, time.Duration, bool) {
+	restoreSystemLookup(t, func(ctx context.Context, _ string) lookupResult {
 		close(systemStarted)
 		<-ctx.Done()
 		close(systemCanceled)
-		return nil, 0, false
+		return lookupResult{}
 	})
 	server := startDoHResolver(t, cloudflareECHConfig)
 	defer server.Close()
@@ -443,9 +494,9 @@ func TestDiscoveryCachesPerHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) {
+	restoreSystemLookup(t, func(context.Context, string) lookupResult {
 		calls++
-		return configList, time.Minute, true
+		return lookupResult{list: configList, ttl: time.Minute, answered: true}
 	})
 
 	for i := 0; i < 3; i++ {
@@ -464,11 +515,11 @@ func TestDiscoveryDoesNotReuseConfigAcrossHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restoreSystemLookup(t, func(_ context.Context, host string) ([]byte, time.Duration, bool) {
+	restoreSystemLookup(t, func(_ context.Context, host string) lookupResult {
 		if host == "with-ech.example.com" {
-			return configList, time.Minute, true
+			return lookupResult{list: configList, ttl: time.Minute, answered: true}
 		}
-		return nil, 0, true
+		return lookupResult{answered: true}
 	})
 
 	if got := echConfigListFor(context.Background(), "with-ech.example.com", zerolog.Nop()); string(got) != string(configList) {
@@ -482,9 +533,9 @@ func TestDiscoveryDoesNotReuseConfigAcrossHosts(t *testing.T) {
 func TestConfigOffSkipsLookup(t *testing.T) {
 	resetECHState(t)
 	called := false
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) {
+	restoreSystemLookup(t, func(context.Context, string) lookupResult {
 		called = true
-		return nil, 0, false
+		return lookupResult{}
 	})
 	cfg := Config(context.Background(), Request{Host: "example.com", Mode: Off, Logger: zerolog.Nop()})
 	if called {
@@ -501,9 +552,9 @@ func TestConfigUsesPinnedList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) {
+	restoreSystemLookup(t, func(context.Context, string) lookupResult {
 		t.Fatal("discovery ran although a config was pinned")
-		return nil, 0, false
+		return lookupResult{}
 	})
 	cfg := Config(context.Background(), Request{Host: "example.com", Mode: Auto, Pinned: configList, Logger: zerolog.Nop()})
 	if !Offered(cfg) || cfg.MinVersion != tls.VersionTLS13 {
@@ -593,7 +644,7 @@ type echoErr string
 
 func (e echoErr) Error() string { return string(e) }
 
-func restoreSystemLookup(t *testing.T, lookup func(context.Context, string) ([]byte, time.Duration, bool)) {
+func restoreSystemLookup(t *testing.T, lookup func(context.Context, string) lookupResult) {
 	t.Helper()
 	previous := echSystemLookup
 	previousResolvers := dohResolversForLookup
@@ -616,9 +667,9 @@ func restoreDoHResolvers(t *testing.T, resolvers []dohResolver) {
 // spend the whole budget on a name that cannot carry an HTTPS record.
 func TestConfigSkipsDiscoveryForIPLiterals(t *testing.T) {
 	resetECHState(t)
-	restoreSystemLookup(t, func(context.Context, string) ([]byte, time.Duration, bool) {
+	restoreSystemLookup(t, func(context.Context, string) lookupResult {
 		t.Fatal("discovery ran for an IP literal")
-		return nil, 0, false
+		return lookupResult{}
 	})
 	cfg := Config(context.Background(), Request{Host: "203.0.113.7", Mode: Auto, Logger: zerolog.Nop()})
 	if Offered(cfg) || cfg.MinVersion != 0 {
@@ -632,9 +683,9 @@ func TestConfigSkipsDiscoveryForIPLiterals(t *testing.T) {
 // A stalled system DNS query stays inside the discovery budget.
 func TestDiscoveryRespectsBudget(t *testing.T) {
 	resetECHState(t)
-	restoreSystemLookup(t, func(ctx context.Context, _ string) ([]byte, time.Duration, bool) {
+	restoreSystemLookup(t, func(ctx context.Context, _ string) lookupResult {
 		<-ctx.Done()
-		return nil, 0, false
+		return lookupResult{}
 	})
 
 	started := time.Now()
