@@ -13,6 +13,63 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// Relay shutdown clears channel, secure-session, and orphan state.
+func TestRelayCloseClearsChannelAndSecureState(t *testing.T) {
+	r := NewRelay(zerolog.Nop(), NewDefaultRelayOption())
+	r.secure = newServerSecureHub(r, zerolog.Nop())
+	channelID := uuid.New()
+	orphanID := uuid.New()
+	r.registerLogicalChannel(channelID, "tcp", nil, nil, channelPathRelay)
+	r.messageQueues.Store(channelID, make(chan BaseMessage, 1))
+	r.connectionSuccessMap.Store(channelID, true)
+
+	session, err := r.secure.newSession(nil, channelID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.secure.register(session)
+
+	r.orphanMu.Lock()
+	r.orphanData[orphanID] = &orphanData{
+		queue: make(chan BaseMessage, 1),
+		timer: time.AfterFunc(time.Hour, func() {}),
+	}
+	r.orphanMu.Unlock()
+
+	r.Close()
+	r.Close()
+
+	if _, ok := r.logicalChannels.Load(channelID); ok {
+		t.Fatal("logical channel remained registered after relay close")
+	}
+	if _, ok := r.messageQueues.Load(channelID); ok {
+		t.Fatal("message queue remained registered after relay close")
+	}
+	if _, ok := r.connectionSuccessMap.Load(channelID); ok {
+		t.Fatal("connection success state remained after relay close")
+	}
+	if _, ok := r.secure.sessions.Load(channelID); ok {
+		t.Fatal("secure session remained registered after relay close")
+	}
+	if _, err := r.secure.openChannel(nil, uuid.New(), nil); err != errSecureSessionClosed {
+		t.Fatalf("openChannel after close: %v", err)
+	}
+	if r.secure.awaitChannel(uuid.New(), time.Second) {
+		t.Fatal("closed secure hub accepted a new channel waiter")
+	}
+	select {
+	case <-session.done:
+	default:
+		t.Fatal("secure session was not closed")
+	}
+	r.orphanMu.Lock()
+	orphanCount := len(r.orphanData)
+	r.orphanMu.Unlock()
+	if orphanCount != 0 {
+		t.Fatalf("orphan data entries remained after relay close: %d", orphanCount)
+	}
+}
+
 // A saturated cleanup queue must apply backpressure to the caller instead of
 // spawning one cleanup goroutine per overflowed channel.
 func TestDisconnectChannelNoGoroutineStorm(t *testing.T) {
@@ -52,6 +109,41 @@ func TestDisconnectChannelNoGoroutineStorm(t *testing.T) {
 		t.Fatalf("goroutine count grew from %d to %d with saturated cleanup queue: overflow spawns per-channel goroutines",
 			base, after)
 	}
+}
+
+func TestDisconnectChannelUnblocksWhenRelayCloses(t *testing.T) {
+	r := NewRelay(zerolog.Nop(), NewDefaultRelayOption().WithChannelCleanupDelay(time.Hour))
+	for i := 0; i < cleanupQueueSize+4; i++ {
+		r.disconnectChannel(uuid.New())
+	}
+
+	blocked := make(chan struct{})
+	go func() {
+		r.disconnectChannel(uuid.New())
+		close(blocked)
+	}()
+	select {
+	case <-blocked:
+		t.Fatal("disconnectChannel did not block on a saturated queue")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		r.Close()
+		close(closed)
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("disconnectChannel remained blocked after relay shutdown")
+	}
+	select {
+	case <-closed:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("relay shutdown waited for the delayed cleanup timer")
+	}
+	r.Close()
 }
 
 // A failed write during drainConnectorReturn requeues the message at the tail

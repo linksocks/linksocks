@@ -3,10 +3,12 @@ package linksocks
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/gorilla/websocket"
 	"github.com/linksocks/linksocks/linksocks/ech"
@@ -27,6 +29,7 @@ type relayDialOptions struct {
 	echOverride []byte
 	// NoEnvProxy ignores proxy settings from the environment.
 	NoEnvProxy bool
+	RootCAs    *x509.CertPool
 	Logger     zerolog.Logger
 }
 
@@ -65,6 +68,9 @@ func newRelayDialer(ctx context.Context, rawURL string, opt relayDialOptions) (*
 			Pinned:   override,
 			Logger:   opt.Logger,
 		})
+		if opt.RootCAs != nil {
+			dialer.TLSClientConfig.RootCAs = opt.RootCAs
+		}
 	case "ws", "http":
 		if opt.Insecure {
 			dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
@@ -81,84 +87,122 @@ func newRelayDialer(ctx context.Context, rawURL string, opt relayDialOptions) (*
 // healthy backend. A client that does not follow it can never establish a
 // connection, so every WebSocket mode must use this helper.
 //
-// ECH is offered when the target host publishes an ECH config; a handshake
-// that fails because of ECH is retried once with a plain ClientHello so a
-// stale or malformed config can never take the connection down.
+// ECH is offered when the target host publishes an ECH config. A rejected
+// offer can be retried once with server-provided configs, then once without ECH.
 func dialRelayWebSocket(ctx context.Context, rawURL string, opt relayDialOptions) (*websocket.Conn, error) {
 	currentURL := rawURL
-	echRetried := false
+	baseOpt := opt
+	echRetryHost := ""
+	echConfigRetried := false
+	plainRetried := false
+
 	for redirectsLeft := MaxRedirects; redirectsLeft >= 0; redirectsLeft-- {
-		dialer, err := newRelayDialer(ctx, currentURL, opt)
+		parsed, err := url.Parse(currentURL)
 		if err != nil {
 			return nil, err
 		}
-		conn, resp, err := dialer.DialContext(ctx, currentURL, nil)
-		if err == nil {
-			return conn, nil
+		host := strings.ToLower(parsed.Hostname())
+		if host != echRetryHost {
+			echRetryHost = host
+			echConfigRetried = false
+			plainRetried = false
+			opt = baseOpt
 		}
-		// gorilla replaces the body with an in-memory reader on a failed
-		// handshake, so closing it here is always safe.
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		if !echRetried && opt.ECHMode != ECHOff {
-			var rejection *tls.ECHRejectionError
-			switch {
-			case errors.As(err, &rejection) && len(rejection.RetryConfigList) > 0:
-				// The server rejected ECH but handed out configs to use next.
-				echRetried = true
-				opt.Logger.Info().Str("host", currentURL).Msg("Relay rejected ECH and offered new configs; retrying with them")
-				retry := opt
-				retry.echOverride = rejection.RetryConfigList
-				return dialRelayWebSocket(ctx, currentURL, retry)
-			case errors.As(err, &rejection), ech.HandshakeFailed(err):
-				// A rejected or unusable ECH offer must not break the relay
-				// connection, so the retry uses a plain ClientHello.
-				echRetried = true
-				opt.Logger.Warn().Err(err).Msg("Encrypted Client Hello was rejected; retrying without ECH")
-				retry := opt
-				retry.ECHMode = ECHOff
-				return dialRelayWebSocket(ctx, currentURL, retry)
+
+		for {
+			dialer, err := newRelayDialer(ctx, currentURL, opt)
+			if err != nil {
+				return nil, err
 			}
-		}
-		if !errors.Is(err, websocket.ErrBadHandshake) || resp == nil ||
-			resp.StatusCode < 301 || resp.StatusCode > 308 {
-			return nil, err
-		}
-
-		location := resp.Header.Get("Location")
-		if location == "" {
-			return nil, errors.New("redirect response missing Location header")
-		}
-		if redirectsLeft == 0 {
-			return nil, fmt.Errorf("too many redirects (maximum %d)", MaxRedirects)
-		}
-
-		next, parseErr := url.Parse(location)
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		if !next.IsAbs() {
-			base, baseErr := url.Parse(currentURL)
-			if baseErr != nil {
-				return nil, baseErr
+			conn, resp, err := dialer.DialContext(ctx, currentURL, nil)
+			if err == nil {
+				return conn, nil
 			}
-			next = base.ResolveReference(next)
-		}
-		switch next.Scheme {
-		case "http":
-			next.Scheme = "ws"
-		case "https":
-			next.Scheme = "wss"
-		}
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 
-		opt.Logger.Debug().
-			Str("from", currentURL).
-			Str("to", next.String()).
-			Int("status", resp.StatusCode).
-			Int("redirects_left", redirectsLeft).
-			Msg("Following WebSocket redirect")
-		currentURL = next.String()
+			if ech.Offered(dialer.TLSClientConfig) {
+				var rejection *tls.ECHRejectionError
+				if errors.As(err, &rejection) {
+					if !echConfigRetried && len(rejection.RetryConfigList) > 0 {
+						echConfigRetried = true
+						opt.echOverride = rejection.RetryConfigList
+						opt.Logger.Info().Str("host", currentURL).Msg("Relay rejected ECH and offered new configs; retrying with them")
+						continue
+					}
+					if !plainRetried {
+						plainRetried = true
+						opt.ECHMode = ECHOff
+						opt.echOverride = nil
+						opt.Logger.Warn().Err(err).Msg("Encrypted Client Hello was rejected; retrying without ECH")
+						continue
+					}
+				} else if !plainRetried && ech.HandshakeFailed(err) {
+					plainRetried = true
+					opt.ECHMode = ECHOff
+					opt.echOverride = nil
+					opt.Logger.Warn().Err(err).Msg("Encrypted Client Hello failed; retrying without ECH")
+					continue
+				}
+			}
+
+			if !errors.Is(err, websocket.ErrBadHandshake) || resp == nil ||
+				resp.StatusCode < 301 || resp.StatusCode > 308 {
+				return nil, err
+			}
+
+			location := resp.Header.Get("Location")
+			if location == "" {
+				return nil, errors.New("redirect response missing Location header")
+			}
+			if redirectsLeft == 0 {
+				return nil, fmt.Errorf("too many redirects (maximum %d)", MaxRedirects)
+			}
+
+			next, parseErr := url.Parse(location)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if !next.IsAbs() {
+				base, baseErr := url.Parse(currentURL)
+				if baseErr != nil {
+					return nil, baseErr
+				}
+				next = base.ResolveReference(next)
+			}
+			secureCurrent := strings.EqualFold(parsed.Scheme, "https") || strings.EqualFold(parsed.Scheme, "wss")
+			switch strings.ToLower(next.Scheme) {
+			case "http":
+				if secureCurrent {
+					return nil, errors.New("refusing insecure WebSocket redirect from a secure connection")
+				}
+				next.Scheme = "ws"
+			case "https":
+				next.Scheme = "wss"
+			case "ws":
+				if secureCurrent {
+					return nil, errors.New("refusing insecure WebSocket redirect from a secure connection")
+				}
+				next.Scheme = "ws"
+			case "wss":
+				next.Scheme = "wss"
+			default:
+				return nil, fmt.Errorf("unsupported WebSocket redirect scheme %q", next.Scheme)
+			}
+
+			opt.Logger.Debug().
+				Str("from", currentURL).
+				Str("to", next.String()).
+				Int("status", resp.StatusCode).
+				Int("redirects_left", redirectsLeft).
+				Msg("Following WebSocket redirect")
+			currentURL = next.String()
+			if !strings.EqualFold(parsed.Hostname(), next.Hostname()) {
+				echRetryHost = ""
+			}
+			break
+		}
 	}
 	return nil, fmt.Errorf("too many redirects (maximum %d)", MaxRedirects)
 }

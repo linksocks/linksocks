@@ -33,6 +33,20 @@ func expBackoff(d time.Duration, factor float64, max time.Duration) time.Duratio
 	return d
 }
 
+func waitContext(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func init() {
 	// quic-go attempts to increase UDP socket buffer sizes for better throughput.
 	// On systems with low rmem/wmem limits or without CAP_NET_ADMIN, it prints a
@@ -135,6 +149,7 @@ type LinkSocksClient struct {
 	directLocalPublicKey     []byte
 	directLocalKeyPair       *directKeyPair
 	directProbeConn          *net.UDPConn
+	directUDPReadMu          sync.Mutex
 	directRemotePublicKey    []byte
 	// directRemoteTokenID is the relay handle a connector announced with its
 	// direct key; the provider resolves it to the connector-token key that
@@ -143,6 +158,7 @@ type LinkSocksClient struct {
 	directLocalReady    bool
 
 	directRemoteSessionID uuid.UUID
+	directPeerGeneration  uint64
 	// directPeerSelected pins this client to one peer; provider pools remain available through the relay.
 	directPeerSelected          bool
 	directRemoteCandidates      []DirectCandidate
@@ -342,9 +358,10 @@ func (c *LinkSocksClient) directMarkRecovered(now time.Time) {
 		if cooldown.Before(c.directDegradedUntil) {
 			c.directDegradedUntil = cooldown
 		}
-	} else {
-		c.directDegradedUntil = time.Time{}
+		c.directMu.Unlock()
+		return
 	}
+	c.directDegradedUntil = time.Time{}
 	sid := c.directPairSessionID
 	c.directMu.Unlock()
 	_ = c.sendDirectMessage(DirectStatusMessage{SessionID: sid, Status: "ready"})
@@ -920,28 +937,28 @@ func NewLinkSocksClient(token string, opt *ClientOption) *LinkSocksClient {
 	}
 
 	client := &LinkSocksClient{
-		instanceID:              uuid.New(),
-		relay:                   NewRelay(opt.Logger, relayOpt),
-		log:                     opt.Logger,
-		token:                   token,
-		wsURL:                   opt.WSURL,
-		reverse:                 opt.Reverse,
-		socksHost:               opt.SocksHost,
-		socksPort:               opt.SocksPort,
-		socksUsername:           opt.SocksUsername,
-		socksPassword:           opt.SocksPassword,
-		socksWaitServer:         opt.SocksWaitServer,
-		reconnect:               opt.Reconnect,
-		reconnectDelay:          opt.ReconnectDelay,
-		retryAuthFailure:        opt.RetryAuthFailure,
-		errors:                  make(chan error, 16),
-		Connected:               make(chan struct{}),
-		Disconnected:            disconnected,
-		IsConnected:             false,
-		numPartners:             0,
-		threads:                 opt.Threads,
-		websockets:              make([]*WSConn, 0, opt.Threads),
-		connectorTokens:         make(map[string]struct{}),
+		instanceID:       uuid.New(),
+		relay:            NewRelay(opt.Logger, relayOpt),
+		log:              opt.Logger,
+		token:            token,
+		wsURL:            opt.WSURL,
+		reverse:          opt.Reverse,
+		socksHost:        opt.SocksHost,
+		socksPort:        opt.SocksPort,
+		socksUsername:    opt.SocksUsername,
+		socksPassword:    opt.SocksPassword,
+		socksWaitServer:  opt.SocksWaitServer,
+		reconnect:        opt.Reconnect,
+		reconnectDelay:   opt.ReconnectDelay,
+		retryAuthFailure: opt.RetryAuthFailure,
+		errors:           make(chan error, 16),
+		Connected:        make(chan struct{}),
+		Disconnected:     disconnected,
+		IsConnected:      false,
+		numPartners:      0,
+		threads:          opt.Threads,
+		websockets:       make([]*WSConn, opt.Threads),
+		socksReady:       make(chan struct{}), connectorTokens: make(map[string]struct{}),
 		connectorSecrets:        make(map[string]struct{}),
 		connectorKeys:           make(map[string][]byte),
 		noEnvProxy:              opt.NoEnvProxy,
@@ -1032,6 +1049,12 @@ func (c *LinkSocksClient) quicNotify() {
 	}
 }
 
+func (c *LinkSocksClient) releaseDirectUDPReader() {
+	c.directUDPReadMu.Unlock()
+	c.directNotify()
+	c.quicNotify()
+}
+
 func (c *LinkSocksClient) startDirectAgent(ctx context.Context) {
 	if c.directMode == DirectModeRelayOnly {
 		return
@@ -1065,6 +1088,9 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 
 		c.directMu.Lock()
 		ready := c.directReady
+		generation := c.directPeerGeneration
+		probing := c.directProbing
+		remoteProtocolVersion := c.directRemoteProtocolVersion
 		pairSet := c.directPairSessionSet
 		pairSession := c.directPairSessionID
 		pairRemoteSession := c.directPairRemoteSessionID
@@ -1113,19 +1139,25 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 		// failed connect, which would permanently stall this side while the
 		// peer waits for us to listen. Backoff below is the real anti-flap.
 		if !pairSet || !pairKeyReady || pairSession == uuid.Nil || len(pairKey) == 0 {
-			time.Sleep(quicBackoff)
+			if !waitContext(ctx, quicBackoff) {
+				return
+			}
 			quicBackoff = expBackoff(quicBackoff, quicBackoffFactor, quicBackoffMax)
 			continue
 		}
 		// Start QUIC once either side indicates direct is possible.
 		if !ready && !peerReady {
-			time.Sleep(quicBackoff)
+			if !waitContext(ctx, quicBackoff) {
+				return
+			}
 			quicBackoff = expBackoff(quicBackoff, quicBackoffFactor, quicBackoffMax)
 			continue
 		}
 		// Both sides need at least one dial target for bidirectional traversal.
 		if probePeer == nil && len(rcands) == 0 {
-			time.Sleep(quicBackoff)
+			if !waitContext(ctx, quicBackoff) {
+				return
+			}
 			quicBackoff = expBackoff(quicBackoff, quicBackoffFactor, quicBackoffMax)
 			continue
 		}
@@ -1136,19 +1168,39 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 		udpConn := c.directProbeConn
 		c.directMu.Unlock()
 		if udpConn == nil {
-			time.Sleep(quicBackoff)
+			if !waitContext(ctx, quicBackoff) {
+				return
+			}
 			quicBackoff = expBackoff(quicBackoff, quicBackoffFactor, quicBackoffMax)
 			continue
 		}
 
+		if probing || !c.directUDPReadMu.TryLock() {
+			if !waitContext(ctx, 50*time.Millisecond) {
+				return
+			}
+			continue
+		}
+		c.directMu.Lock()
+		stale := c.directPeerGeneration != generation || c.directProbing
+		c.directMu.Unlock()
+		if stale {
+			c.releaseDirectUDPReader()
+			continue
+		}
 		mgr, err := NewDirectQUICManagerWithHandshakeTimeout(udpConn, pairSession, pairKey, c.log, c.directHandshakeTimeout)
 		if err != nil {
+			c.releaseDirectUDPReader()
 			c.directMarkDegraded(time.Now(), quicBackoff, fmt.Sprintf("quic manager init: %v", err))
 			c.log.Debug().Err(err).Dur("backoff", quicBackoff).Msg("Direct QUIC manager init failed")
-			time.Sleep(quicBackoff)
+			if !waitContext(ctx, quicBackoff) {
+				return
+			}
 			quicBackoff = expBackoff(quicBackoff, quicBackoffFactor, quicBackoffMax)
 			continue
 		}
+
+		mgr.releasePacketReader = c.releaseDirectUDPReader
 
 		// Both sides dial simultaneously for bidirectional NAT traversal.
 		// preferAccept ensures both peers agree on the same QUIC connection:
@@ -1159,11 +1211,21 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 		connectCtx, cancelConnect := context.WithTimeout(ctx, 12*time.Second)
 		conn, err := mgr.Connect(connectCtx, dialCandidates, preferAccept)
 		cancelConnect()
+		c.directMu.Lock()
+		stale = c.directPeerGeneration != generation
+		c.directMu.Unlock()
+		if stale {
+			_ = mgr.Close()
+			quicBackoff = c.reconnectDelay
+			continue
+		}
 		if err != nil {
 			_ = mgr.Close()
 			c.directMarkDegraded(time.Now(), quicBackoff, fmt.Sprintf("quic connect: %v", err))
 			c.log.Debug().Err(err).Dur("backoff", quicBackoff).Msg("Direct QUIC connect failed")
-			time.Sleep(quicBackoff)
+			if !waitContext(ctx, quicBackoff) {
+				return
+			}
 			quicBackoff = expBackoff(quicBackoff, quicBackoffFactor, quicBackoffMax)
 			continue
 		}
@@ -1173,7 +1235,9 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			_ = mgr.Close()
 			c.directMarkDegraded(time.Now(), quicBackoff, fmt.Sprintf("quic dataplane init: %v", err))
 			c.log.Debug().Err(err).Dur("backoff", quicBackoff).Msg("Direct QUIC dataplane init failed")
-			time.Sleep(quicBackoff)
+			if !waitContext(ctx, quicBackoff) {
+				return
+			}
 			quicBackoff = expBackoff(quicBackoff, quicBackoffFactor, quicBackoffMax)
 			continue
 		}
@@ -1184,13 +1248,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			w := newDirectQUICBoundWriter(c, plane, ch, "direct-quic")
 			// The bind must name the peer behind the running plane, not the
 			// live remote-session field (see directQUICPeerSession).
-			peerSessionID := c.directQUICPeerSession()
-			c.directMu.Lock()
-			if peerSessionID == uuid.Nil {
-				peerSessionID = c.directRemoteSessionID
-			}
-			remoteProtocolVersion := c.directRemoteProtocolVersion
-			c.directMu.Unlock()
+			peerSessionID := pairRemoteSession
 			// Latch the sealed-resume contract for the writer's lifetime, so
 			// a transiently zero version can never let this channel slip onto
 			// the plaintext relay writer.
@@ -1234,15 +1292,21 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 
 		quicBackoff = c.reconnectDelay
 		c.directMu.Lock()
+		if c.directPeerGeneration != generation {
+			c.directMu.Unlock()
+			_ = plane.Close()
+			_ = mgr.Close()
+			continue
+		}
 		c.directReadBackoff = 0
-		c.directMu.Unlock()
-
+		c.directReady = true
 		c.directQUICMu.Lock()
 		c.directQUICManager = mgr
 		c.directQUICPlane = plane
 		c.directQUICPeerSessionID = pairRemoteSession
 		readyCh := c.directQUICReadyCh
 		c.directQUICMu.Unlock()
+		c.directMu.Unlock()
 
 		// Auto-cleanup when the QUIC connection is closed, so a future reconnect
 		// doesn't reuse a Transport that is still registered in quic-go's global
@@ -1268,13 +1332,6 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			close(readyCh)
 		}
 
-		// Mark direct usable even if UDP probing did not observe a reachable candidate.
-		c.directMu.Lock()
-		if !c.directReady {
-			c.directReady = true
-		}
-		c.directMu.Unlock()
-
 		peerAddr := ""
 		if conn != nil && conn.RemoteAddr() != nil {
 			peerAddr = conn.RemoteAddr().String()
@@ -1283,10 +1340,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 		if !preferAccept {
 			role = "dialer"
 		}
-		c.directMu.Lock()
-		remoteSess := c.directRemoteSessionID
-		remoteProtocolVersion := c.directRemoteProtocolVersion
-		c.directMu.Unlock()
+		remoteSess := pairRemoteSession
 		logSess := pairSession
 		if remoteSess != uuid.Nil {
 			logSess = remoteSess
@@ -2050,11 +2104,15 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 					if !nextAllowed.IsZero() && now.Before(nextAllowed) {
 						continue
 					}
+					if !c.directUDPReadMu.TryLock() {
+						continue
+					}
 					nextAllowed = now.Add(1 * time.Minute)
 
 					rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 					stunRes, err := StunDiscoverFromConn(rctx, conn, &StunDiscoverOption{Servers: stunServers, Timeout: c.stunTimeoutOrDefault(), Logger: c.log})
 					cancel()
+					c.releaseDirectUDPReader()
 					if err != nil {
 						c.log.Debug().Err(err).Msg("Direct STUN rediscovery failed")
 						continue
@@ -2103,6 +2161,7 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 
 			c.directMu.Lock()
 			remoteSession = c.directRemoteSessionID
+			generation := c.directPeerGeneration
 			remoteCandidates = append([]DirectCandidate(nil), c.directRemoteCandidates...)
 			remotePub = append([]byte(nil), c.directRemotePublicKey...)
 			pairSession = c.directPairSessionID
@@ -2199,6 +2258,10 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 			if !pairSet {
 				pairSession = minUUID(localSession, remoteSession)
 				c.directMu.Lock()
+				if c.directPeerGeneration != generation {
+					c.directMu.Unlock()
+					continue
+				}
 				c.directPairSessionID = pairSession
 				c.directPairRemoteSessionID = remoteSession
 				c.directPairSessionSet = true
@@ -2252,6 +2315,10 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 				}
 				pairKey = k
 				c.directMu.Lock()
+				if c.directPeerGeneration != generation {
+					c.directMu.Unlock()
+					continue
+				}
 				c.directPairSessionKey = append([]byte(nil), k...)
 				c.directPairKeyReady = true
 				c.directMu.Unlock()
@@ -2266,10 +2333,18 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 			}
 			e.Msg("Starting direct probe")
 
-			prober := NewDirectProber(conn, pairSession, pairKey, c.log)
+			if !c.directUDPReadMu.TryLock() {
+				continue
+			}
 			c.directMu.Lock()
+			if c.directPeerGeneration != generation || c.directReady {
+				c.directMu.Unlock()
+				c.releaseDirectUDPReader()
+				continue
+			}
 			c.directProbing = true
 			c.directMu.Unlock()
+			prober := NewDirectProber(conn, pairSession, pairKey, c.log)
 
 			_ = c.sendDirectMessage(DirectStatusMessage{SessionID: pairSession, Status: "probing"})
 			proberCtx, cancelProber := context.WithCancel(ctx)
@@ -2285,9 +2360,14 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 			cancelProber()
 			// Wait for prober to stop reading from the UDP socket before QUIC reuses it.
 			<-proberDone
+			c.directMu.Lock()
+			if c.directPeerGeneration != generation {
+				c.directMu.Unlock()
+				c.releaseDirectUDPReader()
+				continue
+			}
 
 			if err == nil && res != nil {
-				c.directMu.Lock()
 				c.directReady = true
 				c.directProbing = false
 				c.directProbeFailCount = 0
@@ -2301,6 +2381,7 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 					c.directProbePeer = &peer
 				}
 				c.directMu.Unlock()
+				c.releaseDirectUDPReader()
 
 				_ = c.sendDirectMessage(DirectStatusMessage{
 					SessionID: pairSession,
@@ -2336,7 +2417,6 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 			}
 
 			var backoff time.Duration
-			c.directMu.Lock()
 			c.directProbing = false
 			c.directProbeBackoffSess = pairSession
 			c.directProbeFailCount++
@@ -2348,6 +2428,7 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 				c.directProbeRetryArmed = true
 			}
 			c.directMu.Unlock()
+			c.releaseDirectUDPReader()
 
 			deferFail := false
 			if discovery == DirectDiscoverySTUN && hostMode == DirectHostCandidatesAuto {
@@ -2618,6 +2699,7 @@ func (c *LinkSocksClient) directResetUserLog() {
 }
 
 func (c *LinkSocksClient) directResetPeerStateLocked() {
+	c.directPeerGeneration++
 	c.directRemoteSessionID = uuid.Nil
 	c.directRemoteCandidates = nil
 	c.directRemoteProtocolVersion = 0
@@ -2878,6 +2960,8 @@ func (c *LinkSocksClient) WaitReady(ctx context.Context, timeout time.Duration) 
 
 // Connect starts the client operation
 func (c *LinkSocksClient) Connect(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	// threads parameter is already validated in NewLinkSocksClient
 	c.log.Info().Str("url", c.wsURL).Msg("LinkSocks Client is connecting to")
 
@@ -2924,11 +3008,11 @@ func (c *LinkSocksClient) getNextWebSocket() *WSConn {
 
 // startForward connects to WebSocket server in forward proxy mode
 func (c *LinkSocksClient) startForward(ctx context.Context) error {
-	// Initialize socksReady channel
 	c.mu.Lock()
-	c.socksReady = make(chan struct{})
+	if c.socksReady == nil {
+		c.socksReady = make(chan struct{})
+	}
 	c.mu.Unlock()
-
 	if !c.socksWaitServer {
 		// Start SOCKS server immediately without waiting
 		go func() {
@@ -3087,13 +3171,9 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 	// never receives V1-stamped frames (and vice versa).
 	wsConn.SetProtocolVersion(c.protocolVersion)
 
-	c.mu.Lock()
-	if len(c.websockets) <= index {
-		c.websockets = append(c.websockets, wsConn)
-	} else {
-		c.websockets[index] = wsConn
-	}
-	c.mu.Unlock()
+	defer wsConn.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = wsConn.Close() })
+	defer stopClose()
 	c.directMu.Lock()
 	c.remoteProtocolVersion = 0
 	c.directMu.Unlock()
@@ -3191,13 +3271,28 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 
 	// Advertise direct signaling support in a backward-compatible way.
 	if c.directMode != DirectModeRelayOnly {
-		hello := LogMessage{Level: LogLevelDebug, Msg: fmt.Sprintf("%sdirect_signaling=1;protocol_version=0x%02X", DirectClientHelloPrefix, c.protocolVersion)}
+		hello := c.directClientHello()
 		c.relay.logMessage(hello, "send", wsConn.Label())
 		if err := wsConn.WriteMessage(hello); err != nil {
 			wsConn.Close()
 			return err
 		}
 	}
+
+	c.mu.Lock()
+	if c.closed || ctx.Err() != nil {
+		c.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("client is closed")
+	}
+	if index >= len(c.websockets) {
+		c.websockets = append(c.websockets, make([]*WSConn, index-len(c.websockets)+1)...)
+	}
+	c.websockets[index] = wsConn
+	c.setConnectionStatus(true)
+	c.mu.Unlock()
 
 	c.batchLogger.log("auth_success", c.threads, func(count, total int) {
 		mode := "forward"
@@ -3208,10 +3303,8 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 	})
 
 	if index == 0 {
-		c.setConnectionStatus(true)
 		c.startDirectAgent(ctx)
 	}
-
 	// A reconnect carries over the previously established relay channels whose
 	// server-side writer is still bound to the dead link. Send Resume for each
 	// so the server rebinds them onto this fresh connection, even when the
@@ -3250,7 +3343,7 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 	_ = wsConn.Close()
 
 	c.mu.Lock()
-	if index < len(c.websockets) {
+	if index < len(c.websockets) && c.websockets[index] == wsConn {
 		c.websockets[index] = nil
 	}
 	// Check if all connections are down
@@ -3509,16 +3602,44 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 				}
 
 			case PartnersMessage:
-				c.mu.Lock()
-				c.numPartners = m.Count
-				c.mu.Unlock()
-				c.log.Debug().Int("partners", m.Count).Msg("Updated partners count")
+				c.handlePartners(m)
 
 			default:
 				c.log.Warn().Str("type", msg.GetType()).Msg("Received unknown message type, dropping message")
 			}
 		}
 	}
+}
+
+func (c *LinkSocksClient) directClientHello() LogMessage {
+	return LogMessage{
+		Level: LogLevelDebug,
+		Msg: fmt.Sprintf("%sdirect_signaling=1;protocol_version=0x%02X;session_id=%s",
+			DirectClientHelloPrefix, c.protocolVersion, c.directLocalSessionID),
+	}
+}
+
+func (c *LinkSocksClient) handlePartners(m PartnersMessage) {
+	c.mu.Lock()
+	c.numPartners = m.Count
+	c.mu.Unlock()
+	c.directMu.Lock()
+	selectedDeparted := m.DepartedSessionID != nil && *m.DepartedSessionID == c.directRemoteSessionID
+	refresh := c.directPeerSelected && selectedDeparted && m.Count > 0
+	if m.Count == 0 || selectedDeparted {
+		// Keep the direct transport until a replacement session is selected.
+		c.directPeerSelected = false
+	}
+	c.directMu.Unlock()
+	if refresh {
+		// Request the relay's cached announcements from the remaining peers.
+		if ws := c.getNextWebSocket(); ws != nil {
+			if err := ws.WriteMessage(c.directClientHello()); err != nil {
+				c.log.Debug().Err(err).Msg("Failed to refresh direct peer announcements")
+			}
+		}
+	}
+	c.log.Debug().Int("partners", m.Count).Msg("Updated partners count")
 }
 
 // handlePeerDisconnect applies a disconnect coming from the peer or the relay
@@ -3566,49 +3687,56 @@ func (c *LinkSocksClient) heartbeatHandler(ctx context.Context, ws *WSConn) erro
 // runSocksServer runs local SOCKS5 server
 func (c *LinkSocksClient) runSocksServer(ctx context.Context) error {
 	c.mu.Lock()
+	if c.closed || ctx.Err() != nil {
+		c.mu.Unlock()
+		return ctx.Err()
+	}
 	if c.socksListener != nil {
 		c.mu.Unlock()
 		return nil
 	}
-	c.mu.Unlock()
-
-	// Create TCP listener
-	listener, err := net.Listen("tcp", net.JoinHostPort(c.socksHost, fmt.Sprintf("%d", c.socksPort)))
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", net.JoinHostPort(c.socksHost, fmt.Sprintf("%d", c.socksPort)))
 	if err != nil {
+		c.mu.Unlock()
 		return fmt.Errorf("failed to start SOCKS server: %w", err)
 	}
-
-	c.mu.Lock()
 	c.socksListener = listener
-	c.mu.Unlock()
-
-	c.log.Info().Str("addr", listener.Addr().String()).Msg("Local proxy server started (SOCKS5 + HTTP)")
-
-	// Signal that SOCKS server is ready
+	if c.socksReady == nil {
+		c.socksReady = make(chan struct{})
+	}
 	select {
 	case <-c.socksReady:
 	default:
 		close(c.socksReady)
 	}
+	c.mu.Unlock()
 
-	// Accept connections
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			conn, err := listener.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) {
-					return nil
-				}
-				c.log.Warn().Err(err).Msg("Error accepting local proxy connection")
-				continue
-			}
-
-			c.log.Debug().Str("remote_addr", conn.RemoteAddr().String()).Msg("Accepted local proxy connection")
-			go c.handleSocksRequest(ctx, conn)
+	stopClose := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer func() {
+		stopClose()
+		_ = listener.Close()
+		c.mu.Lock()
+		if c.socksListener == listener {
+			c.socksListener = nil
 		}
+		c.mu.Unlock()
+	}()
+
+	c.log.Info().Str("addr", listener.Addr().String()).Msg("Local proxy server started (SOCKS5 + HTTP)")
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("error accepting local proxy connection: %w", err)
+		}
+		if ctx.Err() != nil {
+			_ = conn.Close()
+			return nil
+		}
+		c.log.Debug().Str("remote_addr", conn.RemoteAddr().String()).Msg("Accepted local proxy connection")
+		go c.handleSocksRequest(ctx, conn)
 	}
 }
 

@@ -1,6 +1,7 @@
 package linksocks
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sort"
@@ -119,6 +120,7 @@ func (c *logicalChannel) prepareWrite(msg BaseMessage) (BaseMessage, MessageWrit
 		}
 		c.sequence++
 		data.Sequence = c.sequence
+		data.Data = bytes.Clone(data.Data)
 		c.pending[data.Sequence] = data
 		msg = data
 	}
@@ -160,10 +162,7 @@ func (c *logicalChannel) recoverWrite(failed MessageWriter, msg BaseMessage, mig
 			// switchToFallback replayed the pending buffer, this frame included.
 			return nil
 		}
-		if err := c.currentWriter().WriteMessage(msg); err != nil {
-			return &transportDownError{cause: err}
-		}
-		return nil
+		return c.writeRecovered(msg)
 	}
 
 	if err := c.ensureSealedWriter(failed, cause); err != nil {
@@ -180,7 +179,15 @@ func (c *logicalChannel) recoverWrite(failed MessageWriter, msg BaseMessage, mig
 	if data, ok := msg.(DataMessage); ok && migration && data.Sequence != 0 {
 		return nil
 	}
-	if err := c.currentWriter().WriteMessage(msg); err != nil {
+	return c.writeRecovered(msg)
+}
+
+func (c *logicalChannel) writeRecovered(msg BaseMessage) error {
+	writer := c.currentWriter()
+	if writer == nil {
+		return &transportDownError{cause: errors.New("logical channel: no active writer")}
+	}
+	if err := writer.WriteMessage(msg); err != nil {
 		return &transportDownError{cause: err}
 	}
 	return nil

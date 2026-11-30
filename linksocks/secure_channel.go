@@ -100,6 +100,7 @@ type secureHub struct {
 	warmMu  sync.Mutex
 	warm    []*warmChannel
 	warming bool
+	closed  bool
 }
 
 // warmChannel is one prepared channel: the session, the queue its decrypted
@@ -148,9 +149,50 @@ func (h *secureHub) session(channelID uuid.UUID) (*secureSession, bool) {
 	return v.(*secureSession), true
 }
 
-func (h *secureHub) register(s *secureSession) {
+func (h *secureHub) register(s *secureSession) bool {
+	h.warmMu.Lock()
+	if h.closed {
+		h.warmMu.Unlock()
+		s.close(errSecureSessionClosed)
+		return false
+	}
 	h.sessions.Store(s.channelID, s)
+	h.warmMu.Unlock()
 	h.wakeWaiters(s.channelID)
+	return true
+}
+
+func (h *secureHub) closeAll() {
+	h.warmMu.Lock()
+	h.closed = true
+	warm := h.warm
+	h.warm = nil
+	h.warming = false
+	h.warmMu.Unlock()
+
+	h.sessions.Range(func(key, value any) bool {
+		h.close(key.(uuid.UUID))
+		return true
+	})
+
+	h.waitersMu.Lock()
+	waiters := h.waiters
+	h.waiters = make(map[uuid.UUID][]chan struct{})
+	h.waitersMu.Unlock()
+	for _, list := range waiters {
+		for _, waiter := range list {
+			close(waiter)
+		}
+	}
+
+	for _, entry := range warm {
+		if entry.session != nil {
+			entry.session.close(errSecureSessionClosed)
+		}
+		if h.relay != nil {
+			h.relay.disconnectChannel(entry.channelID)
+		}
+	}
 }
 
 // awaitChannel waits until a session for the channel is registered. A client
@@ -162,18 +204,28 @@ func (h *secureHub) awaitChannel(channelID uuid.UUID, timeout time.Duration) boo
 		return true
 	}
 	waiter := make(chan struct{})
+	h.warmMu.Lock()
+	if h.closed {
+		h.warmMu.Unlock()
+		return false
+	}
+	if h.has(channelID) {
+		h.warmMu.Unlock()
+		return true
+	}
 	h.waitersMu.Lock()
 	if h.waiters == nil {
 		h.waiters = make(map[uuid.UUID][]chan struct{})
 	}
 	h.waiters[channelID] = append(h.waiters[channelID], waiter)
 	h.waitersMu.Unlock()
+	h.warmMu.Unlock()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-waiter:
-		return true
+		return h.has(channelID)
 	case <-timer.C:
 		h.waitersMu.Lock()
 		list := h.waiters[channelID]
@@ -241,7 +293,9 @@ func (h *secureHub) openChannel(link MessageWriter, channelID uuid.UUID, queue c
 		return nil, err
 	}
 	sess.queue = queue
-	h.register(sess)
+	if !h.register(sess) {
+		return nil, errSecureSessionClosed
+	}
 
 	open := ChannelOpenMessage{ChannelID: channelID}
 	if err := sess.writeWithGrace(func(link MessageWriter) error { return link.WriteMessage(open) }); err != nil {
@@ -393,7 +447,9 @@ func (h *secureHub) acceptChannel(link MessageWriter, m ChannelOpenMessage, acce
 		return
 	}
 	sess.accessCheck = accessCheck
-	h.register(sess)
+	if !h.register(sess) {
+		return
+	}
 	go sess.run()
 }
 
@@ -509,6 +565,13 @@ func (s *secureSession) writeWithGrace(write func(link MessageWriter) error) err
 	grace := s.hub.relay.option.TransportGrace
 	deadline := time.Now().Add(grace)
 	for {
+		select {
+		case <-s.done:
+			return errSecureSessionClosed
+		case <-s.hub.relay.done:
+			return errSecureSessionClosed
+		default:
+		}
 		s.mu.Lock()
 		link := s.link
 		established := s.established
@@ -1162,7 +1225,7 @@ func (h *secureHub) scheduleWarm() {
 		return
 	}
 	h.warmMu.Lock()
-	if h.warming || len(h.warm) >= secureWarmPoolSize {
+	if h.closed || h.warming || len(h.warm) >= secureWarmPoolSize {
 		h.warmMu.Unlock()
 		return
 	}
@@ -1191,6 +1254,12 @@ func (h *secureHub) warmLoop() {
 // the handshake, leaving the session waiting for the connect request that a
 // real connection will send.
 func (h *secureHub) warmOne() bool {
+	h.warmMu.Lock()
+	closed := h.closed
+	h.warmMu.Unlock()
+	if closed {
+		return false
+	}
 	c := h.client
 	if c == nil {
 		return false
@@ -1224,6 +1293,12 @@ func (h *secureHub) warmOne() bool {
 	}
 
 	h.warmMu.Lock()
+	if h.closed {
+		h.warmMu.Unlock()
+		h.close(channelID)
+		h.relay.disconnectChannel(channelID)
+		return false
+	}
 	h.warm = append(h.warm, &warmChannel{
 		channelID: channelID,
 		queue:     queue,

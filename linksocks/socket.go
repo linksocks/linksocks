@@ -70,23 +70,24 @@ func (sm *SocketManager) ReleaseListener(port int) {
 	defer sm.mu.Unlock()
 
 	sock, exists := sm.sockets[port]
-	if !exists {
+	if !exists || sock.refCount <= 0 {
 		return
 	}
 
 	sock.refCount--
-	if sock.refCount <= 0 {
-		// Start delayed cleanup
-		sock.closeTimer = time.AfterFunc(SocketCleanupDelay, func() {
+	if sock.refCount == 0 {
+		var timer *time.Timer
+		timer = time.AfterFunc(SocketCleanupDelay, func() {
 			sm.mu.Lock()
 			defer sm.mu.Unlock()
 
-			if s, ok := sm.sockets[port]; ok && s == sock {
-				sock.listener.Close()
+			if s, ok := sm.sockets[port]; ok && s == sock && sock.refCount == 0 && sock.closeTimer == timer {
+				_ = sock.listener.Close()
 				delete(sm.sockets, port)
 				sm.log.Debug().Int("port", port).Msg("Socket closed after delay")
 			}
 		})
+		sock.closeTimer = timer
 		sm.log.Debug().Int("port", port).Msg("Socket scheduled for delayed cleanup")
 	}
 }

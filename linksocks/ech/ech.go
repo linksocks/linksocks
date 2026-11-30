@@ -756,10 +756,6 @@ func Config(ctx context.Context, req Request) *tls.Config {
 	}
 	config.MinVersion = tls.VersionTLS13
 	config.EncryptedClientHelloConfigList = list
-	config.EncryptedClientHelloRejectionVerify = func(tls.ConnectionState) error {
-		log.Warn().Str("host", host).Msg("Relay rejected Encrypted Client Hello; continuing with a plain ClientHello")
-		return nil
-	}
 	config.VerifyConnection = func(state tls.ConnectionState) error {
 		log.Debug().Str("host", host).Bool("ech_accepted", state.ECHAccepted).Msg("Relay TLS handshake finished")
 		return nil
@@ -773,8 +769,22 @@ func HandshakeFailed(err error) bool {
 	if err == nil {
 		return false
 	}
-	text := strings.ToLower(err.Error())
-	return strings.Contains(text, "ech") || strings.Contains(text, "encrypted client hello")
+	var rejection *tls.ECHRejectionError
+	if errors.As(err, &rejection) {
+		return true
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		message := strings.ToLower(cause.Error())
+		if strings.HasPrefix(message, "tls: ") &&
+			(strings.Contains(message, "echconfig") ||
+				strings.Contains(message, "encryptedclienthelloconfiglist") ||
+				strings.Contains(message, "encrypted client hello") ||
+				strings.Contains(message, "encrypted_client_hello") ||
+				strings.HasSuffix(message, " for ech")) {
+			return true
+		}
+	}
+	return false
 }
 
 // Offered reports whether the TLS configuration carries an ECH config list.

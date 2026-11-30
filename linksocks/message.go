@@ -393,7 +393,8 @@ func (m LogMessage) GetType() string {
 
 // PartnersMessage represents a partners count update message
 type PartnersMessage struct {
-	Count int `json:"count"`
+	Count             int        `json:"count"`
+	DepartedSessionID *uuid.UUID `json:"departed_session_id,omitempty"`
 }
 
 func (m PartnersMessage) GetType() string {
@@ -1223,7 +1224,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 		}
 		compression := payload[17]
 		dataLen := uint32(payload[18])<<24 | uint32(payload[19])<<16 | uint32(payload[20])<<8 | uint32(payload[21])
-		if len(payload) < 22+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-22) {
 			return nil, fmt.Errorf("invalid data message length")
 		}
 
@@ -1278,7 +1279,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			if len(rest) >= 8 {
 				msg.Sequence = binaryUint64(rest[:8])
 			}
-		} else if len(payload) >= 22+int(dataLen)+8 {
+		} else if len(payload)-22-int(dataLen) >= 8 {
 			msg.Sequence = binaryUint64(payload[22+int(dataLen) : 22+int(dataLen)+8])
 		}
 		return msg, nil
@@ -1363,7 +1364,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			return nil, fmt.Errorf("invalid log message")
 		}
 		dataLen := uint32(payload[0])<<24 | uint32(payload[1])<<16 | uint32(payload[2])<<8 | uint32(payload[3])
-		if len(payload) < 4+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-4) {
 			return nil, fmt.Errorf("invalid log message length")
 		}
 		jsonData := payload[4 : 4+dataLen]
@@ -1378,7 +1379,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			return nil, fmt.Errorf("invalid partners message")
 		}
 		dataLen := uint32(payload[0])<<24 | uint32(payload[1])<<16 | uint32(payload[2])<<8 | uint32(payload[3])
-		if len(payload) < 4+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-4) {
 			return nil, fmt.Errorf("invalid partners message length")
 		}
 		jsonData := payload[4 : 4+dataLen]
@@ -1393,7 +1394,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			return nil, fmt.Errorf("invalid direct capabilities message")
 		}
 		dataLen := uint32(payload[0])<<24 | uint32(payload[1])<<16 | uint32(payload[2])<<8 | uint32(payload[3])
-		if len(payload) < 4+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-4) {
 			return nil, fmt.Errorf("invalid direct capabilities message length")
 		}
 		jsonData := payload[4 : 4+dataLen]
@@ -1408,7 +1409,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			return nil, fmt.Errorf("invalid direct rendezvous message")
 		}
 		dataLen := uint32(payload[0])<<24 | uint32(payload[1])<<16 | uint32(payload[2])<<8 | uint32(payload[3])
-		if len(payload) < 4+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-4) {
 			return nil, fmt.Errorf("invalid direct rendezvous message length")
 		}
 		jsonData := payload[4 : 4+dataLen]
@@ -1423,7 +1424,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			return nil, fmt.Errorf("invalid direct status message")
 		}
 		dataLen := uint32(payload[0])<<24 | uint32(payload[1])<<16 | uint32(payload[2])<<8 | uint32(payload[3])
-		if len(payload) < 4+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-4) {
 			return nil, fmt.Errorf("invalid direct status message length")
 		}
 		jsonData := payload[4 : 4+dataLen]
@@ -1498,7 +1499,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			return nil, fmt.Errorf("invalid ChannelID: %w", err)
 		}
 		dataLen := uint32(payload[16])<<24 | uint32(payload[17])<<16 | uint32(payload[18])<<8 | uint32(payload[19])
-		if len(payload) < 20+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-20) {
 			return nil, fmt.Errorf("invalid sealed message length")
 		}
 		return SealedMessage{ChannelID: channelID, Data: payload[20 : 20+dataLen]}, nil
@@ -1541,7 +1542,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 		}
 		end := payload[16]&0x01 != 0
 		dataLen := uint32(payload[17])<<24 | uint32(payload[18])<<16 | uint32(payload[19])<<8 | uint32(payload[20])
-		if len(payload) < 21+int(dataLen) {
+		if uint64(dataLen) > uint64(len(payload)-21) {
 			return nil, fmt.Errorf("invalid web data message length")
 		}
 		data := append([]byte(nil), payload[21:21+dataLen]...)
@@ -1590,7 +1591,7 @@ func unmarshalJSONMessage(payload []byte, name string, dst any) error {
 		return fmt.Errorf("invalid %s message", name)
 	}
 	dataLen := uint32(payload[0])<<24 | uint32(payload[1])<<16 | uint32(payload[2])<<8 | uint32(payload[3])
-	if len(payload) < 4+int(dataLen) {
+	if uint64(dataLen) > uint64(len(payload)-4) {
 		return fmt.Errorf("invalid %s message length", name)
 	}
 	if err := json.Unmarshal(payload[4:4+dataLen], dst); err != nil {

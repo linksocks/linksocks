@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -133,57 +134,62 @@ func (r *Relay) RefuseSocksRequest(conn net.Conn, reason byte) error {
 }
 
 func (r *Relay) refuseSocksOnBuffered(conn *bufferedConn, reason byte) error {
-	buffer := make([]byte, 1024)
-
-	n, err := conn.Read(buffer)
-	if err != nil {
-		return fmt.Errorf("read error: %w", err)
+	defer conn.Close()
+	var buffer [257]byte
+	if _, err := io.ReadFull(conn, buffer[:2]); err != nil {
+		return fmt.Errorf("read SOCKS greeting error: %w", err)
 	}
-	if n == 0 || buffer[0] != 0x05 {
+	if buffer[0] != 0x05 {
 		return fmt.Errorf("invalid socks version")
 	}
-
-	// Consume remaining method bytes if the first read only got the header.
-	if n >= 2 {
-		methodsDeclared := int(buffer[1])
-		alreadyRead := n - 2
-		if alreadyRead < methodsDeclared {
-			remaining := methodsDeclared - alreadyRead
-			if _, err := io.ReadFull(conn, buffer[:remaining]); err != nil {
-				return fmt.Errorf("read auth methods error: %w", err)
-			}
-		}
+	methodCount := int(buffer[1])
+	if _, err := io.ReadFull(conn, buffer[:methodCount]); err != nil {
+		return fmt.Errorf("read auth methods error: %w", err)
 	}
-
+	if !slices.Contains(buffer[:methodCount], byte(0x00)) {
+		if _, err := conn.Write([]byte{0x05, 0xff}); err != nil {
+			return fmt.Errorf("write auth response error: %w", err)
+		}
+		return fmt.Errorf("no acceptable SOCKS authentication method")
+	}
 	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
 		return fmt.Errorf("write auth response error: %w", err)
 	}
 
-	n, err = conn.Read(buffer)
-	if err != nil {
+	if _, err := io.ReadFull(conn, buffer[:4]); err != nil {
 		if err == io.EOF {
-			r.log.Debug().Msg("Client closed SOCKS connection")
 			return nil
 		}
-		return fmt.Errorf("read request error: %w", err)
+		return fmt.Errorf("read request header error: %w", err)
 	}
-	if n < 7 {
-		return fmt.Errorf("request too short")
+	if buffer[0] != 0x05 || buffer[2] != 0x00 {
+		return fmt.Errorf("invalid SOCKS request header")
+	}
+	var addressLength int
+	switch buffer[3] {
+	case 0x01:
+		addressLength = 4
+	case 0x03:
+		if _, err := io.ReadFull(conn, buffer[:1]); err != nil {
+			return fmt.Errorf("read domain length error: %w", err)
+		}
+		addressLength = int(buffer[0])
+		if addressLength == 0 {
+			return fmt.Errorf("empty SOCKS domain")
+		}
+	case 0x04:
+		addressLength = 16
+	default:
+		return fmt.Errorf("unsupported SOCKS address type: %d", buffer[3])
+	}
+	if _, err := io.ReadFull(conn, buffer[:addressLength+2]); err != nil {
+		return fmt.Errorf("read request address error: %w", err)
 	}
 
-	response := []byte{
-		0x05,
-		reason,
-		0x00,
-		0x01,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00,
-	}
+	response := []byte{0x05, reason, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 	if _, err := conn.Write(response); err != nil {
 		return fmt.Errorf("write refusal response error: %w", err)
 	}
-
-	_ = conn.Close()
 	return nil
 }
 

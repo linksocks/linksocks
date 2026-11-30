@@ -42,6 +42,9 @@ func (p *PortPool) Get(requestedPort int) int {
 	defer p.mutex.Unlock()
 
 	// If a specific port is requested (allow any port, not just those in pool)
+	if requestedPort < 0 || requestedPort > 65535 {
+		return 0
+	}
 	if requestedPort != 0 {
 		if !p.usedPorts[requestedPort] {
 			p.usedPorts[requestedPort] = true
@@ -61,7 +64,7 @@ func (p *PortPool) Get(requestedPort int) int {
 	for i := 0; i < poolSize; i++ {
 		idx := (startIdx + i) % poolSize
 		port := p.ports[idx]
-		if !p.usedPorts[port] {
+		if port > 0 && port <= 65535 && !p.usedPorts[port] {
 			p.usedPorts[port] = true
 			return port
 		}

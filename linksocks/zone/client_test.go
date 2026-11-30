@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -24,7 +26,149 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/linksocks/linksocks/internal/echtest"
+	"github.com/linksocks/linksocks/linksocks/ech"
 )
+
+func TestFetchJSONUsesECH(t *testing.T) {
+	configList, key, err := echtest.ConfigAndKey("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan bool, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		accepted <- r.TLS != nil && r.TLS.ECHAccepted
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
+	server.TLS = &tls.Config{EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{key}}
+	server.StartTLS()
+	defer server.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	var result map[string]bool
+	_, err = fetchJSON(context.Background(), options{
+		url:       server.URL,
+		noProxy:   true,
+		ech:       ech.Auto,
+		echConfig: configList,
+		rootCAs:   roots,
+	}, "/api/zones/public", &result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result["ok"] {
+		t.Fatalf("coordinator response = %v", result)
+	}
+	if !<-accepted {
+		t.Fatal("coordinator HTTP request did not use ECH")
+	}
+}
+
+func TestFetchJSONFallsBackWhenECHIsRejected(t *testing.T) {
+	configList, _, err := echtest.ConfigAndKey("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
+	defer server.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	var result map[string]bool
+	_, err = fetchJSON(context.Background(), options{
+		url:       server.URL,
+		noProxy:   true,
+		ech:       ech.Auto,
+		echConfig: configList,
+		rootCAs:   roots,
+	}, "/api/zones/public", &result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result["ok"] {
+		t.Fatalf("coordinator response = %v", result)
+	}
+}
+
+func TestZoneWebSocketFallsBackWhenECHIsRejected(t *testing.T) {
+	configList, _, err := echtest.ConfigAndKey("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgraded := make(chan bool, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, upgradeErr := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if upgradeErr != nil {
+			upgraded <- false
+			return
+		}
+		defer conn.Close()
+		upgraded <- true
+	}))
+	defer server.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	dialer := *websocket.DefaultDialer
+	dialer.TLSClientConfig = ech.Config(context.Background(), ech.Request{
+		Host:   "127.0.0.1",
+		Mode:   ech.Auto,
+		Pinned: configList,
+	})
+	dialer.TLSClientConfig.RootCAs = roots
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := dialZoneWebSocket(ctx, &dialer, "wss://"+strings.TrimPrefix(server.URL, "https://")+"/socket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if !<-upgraded {
+		t.Fatal("server did not receive a WebSocket upgrade")
+	}
+}
+
+func TestFetchJSONRejectsSecureRedirectDowngrade(t *testing.T) {
+	targetHit := make(chan struct{}, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit <- struct{}{}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
+	defer target.Close()
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/info", http.StatusFound)
+	}))
+	defer origin.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(origin.Certificate())
+
+	var result map[string]bool
+	_, err := fetchJSON(context.Background(), options{url: origin.URL, noProxy: true, rootCAs: roots}, "/info", &result)
+	if err == nil || !strings.Contains(err.Error(), "refusing insecure coordinator redirect") {
+		t.Fatalf("fetchJSON error = %v, want insecure redirect rejection", err)
+	}
+	select {
+	case <-targetHit:
+		t.Fatal("coordinator followed an HTTPS-to-HTTP redirect")
+	default:
+	}
+}
+
+func TestFetchJSONBoundsRedirects(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/info", http.StatusFound)
+	}))
+	defer server.Close()
+	var result map[string]bool
+	_, err := fetchJSON(context.Background(), options{url: server.URL, noProxy: true}, "/info", &result)
+	if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("fetchJSON error = %v, want redirect limit", err)
+	}
+}
 
 func TestConnectThroughHTTPRedirect(t *testing.T) {
 	const id = "b5bf1fe8-c357-4b77-b70e-3e6487b47e52"
@@ -357,6 +501,46 @@ func startUDPEcho(t *testing.T) int {
 	return socket.LocalAddr().(*net.UDPAddr).Port
 }
 
+func TestInboundOpenClosesLocalSocketWhenAcceptFails(t *testing.T) {
+	session := startFakeZoneClient(t, settings{DefaultAction: "allow"}, 0)
+	session.ws.Close()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_ = listener.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second))
+
+	rules, err := compileSettings(settings{DefaultAction: "allow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &connection{
+		ws: session.ws, cipher: session.cipher, rules: rules,
+		ctx: context.Background(), streams: newStreamTable(),
+	}
+	id := uint32(123)
+	_, _, fields, err := streamOp(openMessage(id, session.client, session.peer, uint16(listener.Addr().(*net.TCPAddr).Port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.handleOpen(id, fields)
+	accepted, err := listener.Accept()
+	if err != nil {
+		t.Fatalf("local service was not dialed: %v", err)
+	}
+	defer accepted.Close()
+	_ = accepted.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	var buffer [1]byte
+	if _, err := accepted.Read(buffer[:]); err != io.EOF {
+		t.Fatalf("local service socket remained open after failed ACCEPT: %v", err)
+	}
+	if c.streams.get(id) != nil {
+		t.Fatal("failed inbound stream remained registered")
+	}
+}
+
 func TestServeAcceptsInboundStream(t *testing.T) {
 	echoPort, _ := startTCPEcho(t)
 	session := startFakeZoneClient(t, settings{DefaultAction: "allow", Welcome: "hello zone"}, 0)
@@ -531,6 +715,35 @@ func TestServeSOCKSConnectToMember(t *testing.T) {
 	})
 }
 
+func TestServeSOCKSConnectResetBeforeAccept(t *testing.T) {
+	proxyPort := freePort(t)
+	session := startFakeZoneClient(t, settings{DefaultAction: "allow"}, proxyPort)
+	session.waitFor(fmt.Sprintf("SOCKS5 proxy listening addr=127.0.0.1:%d", proxyPort))
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	socksHandshake(t, conn)
+	if _, err := conn.Write(socksConnectRequest(socksCommandTCP, session.peer.AsSlice(), socksAddressIPv4, 8080)); err != nil {
+		t.Fatal(err)
+	}
+	open := session.expect("OPEN", func(message []byte) bool {
+		op, _, _, err := streamOp(message)
+		return err == nil && op == opOpen
+	})
+	_, id, _, err := streamOp(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.write(resetMessage(id, 1))
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if code := readSocksReply(t, conn); code == socksSucceeded {
+		t.Fatal("reset stream was reported as connected")
+	}
+}
+
 func TestServeSOCKSDatagramRoundTrip(t *testing.T) {
 	proxyPort := freePort(t)
 	session := startFakeZoneClient(t, settings{DefaultAction: "allow"}, proxyPort)
@@ -584,6 +797,83 @@ func TestServeSOCKSDatagramRoundTrip(t *testing.T) {
 	if err != nil || parsed.address != session.peer.String() || parsed.port != 7777 || string(payload) != "answer" {
 		t.Fatalf("SOCKS UDP response = %+v %q %v", parsed, payload, err)
 	}
+}
+
+func TestServeSOCKSDatagramsKeepClientMappingsSeparate(t *testing.T) {
+	proxyPort := freePort(t)
+	session := startFakeZoneClient(t, settings{DefaultAction: "allow"}, proxyPort)
+	session.waitFor(fmt.Sprintf("SOCKS5 proxy listening addr=127.0.0.1:%d", proxyPort))
+
+	openAssociation := func() net.Conn {
+		t.Helper()
+		conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		socksHandshake(t, conn)
+		if _, err := conn.Write(socksConnectRequest(socksCommandUDP, []byte{0, 0, 0, 0}, socksAddressIPv4, 0)); err != nil {
+			t.Fatal(err)
+		}
+		rawReply := make([]byte, 10)
+		if _, err := io.ReadFull(conn, rawReply); err != nil || rawReply[1] != socksSucceeded {
+			t.Fatalf("UDP ASSOCIATE reply = %x, %v", rawReply, err)
+		}
+		relay := net.JoinHostPort(net.IP(rawReply[4:8]).String(), fmt.Sprint(binary.BigEndian.Uint16(rawReply[8:10])))
+		socket, err := net.Dial("udp", relay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { socket.Close() })
+		_ = socket.SetDeadline(time.Now().Add(2 * time.Second))
+		return socket
+	}
+
+	first, second := openAssociation(), openAssociation()
+	send := func(socket net.Conn, payload string) uint16 {
+		t.Helper()
+		if _, err := socket.Write(formatSocksUDPResponse(session.peer, 7777, []byte(payload))); err != nil {
+			t.Fatal(err)
+		}
+		message := session.expect("datagram", func(message []byte) bool {
+			return len(message) > 0 && message[0] == kindDatagram
+		})
+		d, err := session.cipher.openDatagram(message)
+		if err != nil || string(d.payload) != payload {
+			t.Fatalf("outbound datagram = %+v, %v", d, err)
+		}
+		return d.srcPort
+	}
+	firstPort := send(first, "first")
+	secondPort := send(second, "second")
+	if firstPort == secondPort {
+		t.Fatal("test UDP source ports collided")
+	}
+	reply := func(port uint16, payload string) {
+		t.Helper()
+		message, err := session.cipher.sealDatagram(session.client, 7777, port, []byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.write(message)
+	}
+	reply(firstPort, "first-answer")
+	reply(secondPort, "second-answer")
+	receive := func(socket net.Conn, expected string) {
+		t.Helper()
+		buffer := make([]byte, 256)
+		n, err := socket.Read(buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := parseSocksUDPRequest(buffer[:n])
+		if err != nil || string(payload) != expected {
+			t.Fatalf("received %q, %v, want %q", payload, err, expected)
+		}
+	}
+	receive(second, "second-answer")
+	receive(first, "first-answer")
 }
 
 func TestRunStopsWhenRemovedFromZone(t *testing.T) {

@@ -273,9 +273,10 @@ type DirectQUICManager struct {
 	sessionID  uuid.UUID
 	sessionKey []byte
 
-	mu     sync.Mutex
-	active *quic.Conn
-	closed bool
+	mu                  sync.Mutex
+	active              *quic.Conn
+	closed              bool
+	releasePacketReader func()
 }
 
 func NewDirectQUICManager(conn net.PacketConn, sessionID uuid.UUID, sessionKey []byte, logger zerolog.Logger) (*DirectQUICManager, error) {
@@ -566,8 +567,12 @@ func (m *DirectQUICManager) Close() error {
 	ln := m.listener
 	tr := m.transport
 	c := m.active
+	release := m.releasePacketReader
 	m.mu.Unlock()
 
+	if release != nil {
+		defer release()
+	}
 	if c != nil {
 		_ = c.CloseWithError(0, "closing")
 	}

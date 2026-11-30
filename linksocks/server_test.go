@@ -20,14 +20,24 @@ func TestRebindConnectorChannelsDetectsHalfOpenDeadLink(t *testing.T) {
 	chID := uuid.New()
 	token := "rev-token"
 
-	// The half-open dead link is still registered as an online client.
+	// Both connector links belong to the same reverse token and connector identity.
+	deadID, freshID := uuid.New(), uuid.New()
+	const connectorToken = "connector-token"
 	srv.mu.Lock()
-	srv.clients[uuid.New()] = dead
+	srv.clients[deadID] = dead
+	srv.clientMeta[deadID] = &directClientMeta{
+		InternalToken: connectorToken, ReverseToken: token, Role: directClientRoleConnector,
+	}
+	srv.clients[freshID] = fresh
+	srv.clientMeta[freshID] = &directClientMeta{
+		InternalToken: connectorToken, ReverseToken: token, Role: directClientRoleConnector,
+	}
 	srv.mu.Unlock()
 
 	srv.connCache.mu.Lock()
 	srv.connCache.tokenCache[token] = []uuid.UUID{chID}
 	srv.connCache.channelIDToConnector[chID] = dead
+	srv.connCache.channelIDToConnectorToken[chID] = connectorToken
 	srv.connCache.mu.Unlock()
 
 	srv.rebindConnectorChannels(token, fresh)

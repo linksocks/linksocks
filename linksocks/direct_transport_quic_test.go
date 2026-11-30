@@ -127,7 +127,8 @@ func (w *recordingWriter) Label() string { return "recording" }
 // queue, the way the direct read loop sees it.
 func deliveryTestRig(t *testing.T, queueSize int) (*LinkSocksClient, *Relay, *logicalChannel, chan BaseMessage) {
 	t.Helper()
-	relay := NewRelay(zerolog.Nop(), NewDefaultRelayOption())
+	option := NewDefaultRelayOption().WithChannelCleanupDelay(10 * time.Millisecond)
+	relay := NewRelay(zerolog.Nop(), option)
 	t.Cleanup(relay.Close)
 
 	client := &LinkSocksClient{relay: relay, log: zerolog.Nop()}

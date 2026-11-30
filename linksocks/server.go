@@ -67,7 +67,7 @@ type LinkSocksServer struct {
 	connCache *connectorCache
 
 	// Active SOCKS servers
-	socksTasks map[int]context.CancelFunc // Active SOCKS server tasks
+	socksTasks map[int]*socksTask
 
 	// Socket reuse management
 	waitingSockets map[int]*waitingSocket // Sockets waiting for reuse
@@ -113,7 +113,8 @@ type directClientMeta struct {
 	ReverseToken  string // For connector clients only
 	Role          directClientRole
 
-	SupportsDirect bool
+	SupportsDirect  bool
+	DirectSessionID uuid.UUID
 
 	LastCapabilities *DirectCapabilitiesMessage
 	LastRendezvous   *DirectRendezvousMessage
@@ -124,6 +125,11 @@ type directClientMeta struct {
 type clientInfo struct {
 	ID   uuid.UUID
 	Conn *WSConn
+}
+
+type socksTask struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type waitingSocket struct {
@@ -138,8 +144,9 @@ type connectorCache struct {
 	// returnQueues holds provider return-path data (provider -> connector)
 	// that could not be delivered while the connector link was down; it is
 	// drained onto the fresh link when the connector reconnects.
-	returnQueues map[uuid.UUID]*orphanData
-	tokenCache   map[string][]uuid.UUID // Maps token to list of channel_ids
+	returnQueues              map[uuid.UUID]*orphanData
+	tokenCache                map[string][]uuid.UUID // Maps reverse tokens to channel IDs
+	channelIDToConnectorToken map[uuid.UUID]string
 	// pumpActive tracks channels with a running forwarder pump, so a resume on
 	// a reconnected connector link only rebinds the mapping instead of
 	// launching a second pump over the same queue.
@@ -150,12 +157,13 @@ type connectorCache struct {
 // newConnectorCache creates a new connector cache
 func newConnectorCache() *connectorCache {
 	return &connectorCache{
-		channelIDToClient:    make(map[uuid.UUID]*WSConn),
-		channelIDToConnector: make(map[uuid.UUID]*WSConn),
-		orphanQueues:         make(map[uuid.UUID]*orphanData),
-		returnQueues:         make(map[uuid.UUID]*orphanData),
-		tokenCache:           make(map[string][]uuid.UUID),
-		pumpActive:           make(map[uuid.UUID]bool),
+		channelIDToClient:         make(map[uuid.UUID]*WSConn),
+		channelIDToConnector:      make(map[uuid.UUID]*WSConn),
+		orphanQueues:              make(map[uuid.UUID]*orphanData),
+		returnQueues:              make(map[uuid.UUID]*orphanData),
+		tokenCache:                make(map[string][]uuid.UUID),
+		channelIDToConnectorToken: make(map[uuid.UUID]string),
+		pumpActive:                make(map[uuid.UUID]bool),
 	}
 }
 
@@ -422,7 +430,7 @@ func NewLinkSocksServer(opt *ServerOption) *LinkSocksServer {
 		tokenOptions:           make(map[string]*ReverseTokenOptions),
 		forwardTokenAC:         make(map[string]*AccessControl),
 		connectorTokenAC:       make(map[string]*AccessControl),
-		socksTasks:             make(map[int]context.CancelFunc),
+		socksTasks:             make(map[int]*socksTask),
 		socksWaitClient:        opt.SocksWaitClient,
 		connectorWait:          opt.ConnectorWait,
 		transportGrace:         opt.TransportGrace,
@@ -457,11 +465,21 @@ func (s *LinkSocksServer) clientHelloIndicatesDirectSupport(m LogMessage) bool {
 	return strings.Contains(m.Msg, "direct_signaling=1")
 }
 
-func (s *LinkSocksServer) markClientSupportsDirect(clientID uuid.UUID) {
+func (s *LinkSocksServer) markClientSupportsDirect(clientID uuid.UUID, hello LogMessage) {
+	var sessionID uuid.UUID
+	for _, field := range strings.Split(strings.TrimPrefix(hello.Msg, DirectClientHelloPrefix), ";") {
+		if value, ok := strings.CutPrefix(field, "session_id="); ok {
+			sessionID, _ = uuid.Parse(value)
+			break
+		}
+	}
 	s.mu.Lock()
 	meta := s.clientMeta[clientID]
 	if meta != nil {
 		meta.SupportsDirect = true
+		if sessionID != uuid.Nil {
+			meta.DirectSessionID = sessionID
+		}
 		meta.UpdatedAt = time.Now()
 	}
 	s.mu.Unlock()
@@ -627,22 +645,65 @@ func (s *LinkSocksServer) findDirectPeer(sessionID uuid.UUID, source *WSConn) *W
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for clientID, meta := range s.clientMeta {
-		if meta == nil || meta.LastCapabilities == nil || meta.LastCapabilities.SessionID != sessionID {
-			continue
-		}
-		peer := s.clients[clientID]
-		if peer != nil && peer != source {
-			return peer
+
+	var sourceMeta *directClientMeta
+	for clientID, ws := range s.clients {
+		if ws == source {
+			sourceMeta = s.clientMeta[clientID]
+			break
 		}
 	}
-	return nil
+	if sourceMeta == nil {
+		return nil
+	}
+
+	now := time.Now()
+	var alternate *WSConn
+	for clientID, meta := range s.clientMeta {
+		if meta == nil {
+			continue
+		}
+		switch sourceMeta.Role {
+		case directClientRoleConnector:
+			if meta.Role != directClientRoleReverse || meta.InternalToken != sourceMeta.ReverseToken {
+				continue
+			}
+		case directClientRoleReverse:
+			if meta.Role != directClientRoleConnector || meta.ReverseToken != sourceMeta.InternalToken {
+				continue
+			}
+		default:
+			continue
+		}
+
+		peer := s.clients[clientID]
+		if peer == nil || peer == source || peer.isStale(now) {
+			continue
+		}
+		if meta.DirectSessionID != uuid.Nil && meta.DirectSessionID != sessionID {
+			continue
+		}
+		if meta.LastCapabilities != nil && meta.LastCapabilities.SessionID == sessionID {
+			return peer
+		}
+		if meta.DirectSessionID == sessionID && alternate == nil {
+			alternate = peer
+		}
+	}
+	return alternate
 }
 
 func (s *LinkSocksServer) bindDirectChannel(channelID, peerSessionID uuid.UUID, source *WSConn, role directClientRole, token string) {
 	peer := s.findDirectPeer(peerSessionID, source)
+	connectorToken := ""
+	if role == directClientRoleConnector {
+		connectorToken = s.connectorTokenForLink(token, source)
+	}
 
 	s.connCache.mu.Lock()
+	if connectorToken != "" {
+		s.connCache.channelIDToConnectorToken[channelID] = connectorToken
+	}
 	switch role {
 	case directClientRoleConnector:
 		if _, exists := s.connCache.channelIDToConnector[channelID]; !exists {
@@ -784,11 +845,11 @@ func (s *LinkSocksServer) AddReverseToken(opts *ReverseTokenOptions) (*ReverseTo
 	// Generate SHA256 version of the token
 	hash := sha256.Sum256([]byte(token))
 	sha256Token := hex.EncodeToString(hash[:])
-	s.sha256TokenMap[sha256Token] = token
 
 	// For autonomy tokens, don't allocate a port
 	if opts.AllowManageConnector {
 		s.tokens[token] = -1 // Use -1 to indicate no SOCKS port
+		s.sha256TokenMap[sha256Token] = token
 		s.tokenOptions[token] = opts
 		s.log.Info().Msg("New autonomy reverse token added")
 		return &ReverseTokenResult{
@@ -805,25 +866,27 @@ func (s *LinkSocksServer) AddReverseToken(opts *ReverseTokenOptions) (*ReverseTo
 		}, nil
 	}
 
-	// Get port from pool
+	if opts.Port < 0 || opts.Port > 65535 {
+		return nil, fmt.Errorf("invalid port: %d", opts.Port)
+	}
+	if s.portPool == nil {
+		return nil, errors.New("port pool is not configured")
+	}
 	assignedPort := s.portPool.Get(opts.Port)
 	if assignedPort == 0 {
 		return nil, fmt.Errorf("cannot allocate port: %d", opts.Port)
 	}
 
 	// Store token information
+	s.sha256TokenMap[sha256Token] = token
 	s.tokens[token] = assignedPort
 	s.tokenOptions[token] = opts
 
 	// Start SOCKS server immediately if we're not waiting for clients
 	if s.wsServer != nil && !s.socksWaitClient {
-		ctx, cancel := context.WithCancel(context.Background())
-		s.socksTasks[assignedPort] = cancel
-		go func() {
-			if err := s.runSocksServer(ctx, token, assignedPort); err != nil {
-				s.log.Warn().Err(err).Int("port", assignedPort).Msg("SOCKS server error")
-			}
-		}()
+		if err := s.startSocksTaskLocked(context.Background(), token, assignedPort); err != nil {
+			s.log.Warn().Err(err).Int("port", assignedPort).Msg("SOCKS server error")
+		}
 	}
 
 	s.log.Info().Int("port", assignedPort).Msg("New reverse proxy token added")
@@ -955,6 +1018,8 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.removeTokenHashLocked(token)
+
 	// Clean up any internal tokens first
 	if internalTokens, exists := s.internalTokens[token]; exists {
 		for _, internalToken := range internalTokens {
@@ -966,6 +1031,7 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 				}
 				delete(s.tokenClients, internalToken)
 			}
+			s.removeTokenHashLocked(internalToken)
 			delete(s.tokens, internalToken)
 			delete(s.tokenIndexes, internalToken)
 			delete(s.tokenOptions, internalToken)
@@ -977,17 +1043,17 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 
 	// Handle connector proxy token
 	if _, isConnector := s.connectorTokens[token]; isConnector {
-		// Clean up connector cache
-		s.connCache.mu.Lock()
-		if ids, exists := s.connCache.tokenCache[token]; exists {
-			for _, id := range ids {
-				delete(s.connCache.channelIDToClient, id)
-				delete(s.connCache.channelIDToConnector, id)
-				delete(s.connCache.orphanQueues, id)
+		s.connCache.mu.RLock()
+		var channelIDs []uuid.UUID
+		for channelID, owner := range s.connCache.channelIDToConnectorToken {
+			if owner == token {
+				channelIDs = append(channelIDs, channelID)
 			}
-			delete(s.connCache.tokenCache, token)
 		}
-		s.connCache.mu.Unlock()
+		s.connCache.mu.RUnlock()
+		for _, channelID := range channelIDs {
+			s.cleanupConnectorChannel(channelID)
+		}
 
 		// Close all client connections for this token
 		if clients, ok := s.tokenClients[token]; ok {
@@ -1009,20 +1075,15 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 
 	// Handle reverse proxy token
 	if port, isReverse := s.tokens[token]; isReverse {
+		s.connCache.mu.RLock()
+		channelIDs := append([]uuid.UUID(nil), s.connCache.tokenCache[token]...)
+		s.connCache.mu.RUnlock()
+		for _, channelID := range channelIDs {
+			s.cleanupConnectorChannel(channelID)
+		}
 		// Remove all connector tokens using this reverse token
 		for connectorToken, rt := range s.connectorTokens {
 			if rt == token {
-				s.connCache.mu.Lock()
-				if ids, exists := s.connCache.tokenCache[connectorToken]; exists {
-					for _, id := range ids {
-						delete(s.connCache.channelIDToClient, id)
-						delete(s.connCache.channelIDToConnector, id)
-						delete(s.connCache.orphanQueues, id)
-					}
-					delete(s.connCache.tokenCache, connectorToken)
-				}
-				s.connCache.mu.Unlock()
-
 				if clients, ok := s.tokenClients[connectorToken]; ok {
 					for _, client := range clients {
 						client.Conn.Close()
@@ -1030,6 +1091,7 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 					}
 					delete(s.tokenClients, connectorToken)
 				}
+				s.removeTokenHashLocked(connectorToken)
 				delete(s.connectorTokens, connectorToken)
 				delete(s.connectorTokenAC, connectorToken)
 				s.log.Info().Str("token", connectorToken).Msg("Connector token removed")
@@ -1052,14 +1114,10 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 		delete(s.tokenAvailability, token)
 		delete(s.tokenWaiters, token)
 
-		// Cancel and clean up SOCKS server if it exists
-		if cancel, exists := s.socksTasks[port]; exists {
-			cancel()
-			delete(s.socksTasks, port)
+		s.stopSocksTaskLocked(port)
+		if port > 0 && s.portPool != nil {
+			s.portPool.Put(port)
 		}
-
-		// Return port to pool
-		s.portPool.Put(port)
 
 		s.log.Info().Str("token", token).Msg("Reverse token removed")
 
@@ -1089,6 +1147,11 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 	return true
 }
 
+func (s *LinkSocksServer) removeTokenHashLocked(token string) {
+	hash := sha256.Sum256([]byte(token))
+	delete(s.sha256TokenMap, hex.EncodeToString(hash[:]))
+}
+
 // handlePendingToken handles starting SOCKS server for a token
 func (s *LinkSocksServer) handlePendingToken(ctx context.Context, token string) error {
 	if s.socksWaitClient {
@@ -1099,20 +1162,10 @@ func (s *LinkSocksServer) handlePendingToken(ctx context.Context, token string) 
 	defer s.mu.Unlock()
 
 	socksPort, exists := s.tokens[token]
-	if !exists {
+	if !exists || socksPort <= 0 {
 		return nil
 	}
-
-	if _, running := s.socksTasks[socksPort]; !running {
-		ctx, cancel := context.WithCancel(ctx)
-		s.socksTasks[socksPort] = cancel
-		go func() {
-			if err := s.runSocksServer(ctx, token, socksPort); err != nil {
-				s.log.Warn().Err(err).Int("port", socksPort).Msg("SOCKS server error")
-			}
-		}()
-	}
-	return nil
+	return s.startSocksTaskLocked(ctx, token, socksPort)
 }
 
 // Serve starts the WebSocket server and waits for clients
@@ -1170,8 +1223,21 @@ func (s *LinkSocksServer) Serve(ctx context.Context) error {
 		Handler: mux,
 	}
 
-	// Assign once. Background goroutines must not rely on this pointer remaining non-nil.
+	// Bind before starting pending local listeners or publishing readiness.
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", srv.Addr, err)
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = listener.Close()
+		return errors.New("server is closed")
+	}
 	s.wsServer = srv
+	s.mu.Unlock()
+	defer s.Close()
+	defer listener.Close()
 
 	// Handle all pending tokens
 	s.mu.RLock()
@@ -1187,14 +1253,6 @@ func (s *LinkSocksServer) Serve(ctx context.Context) error {
 		}
 	}
 
-	// Listen explicitly so readiness is signaled by the listener itself
-	// instead of a dial-polling loop.
-	listener, err := net.Listen("tcp", srv.Addr)
-	if err != nil {
-		s.reportError(fmt.Errorf("failed to listen on %s: %w", srv.Addr, err))
-		return ctx.Err()
-	}
-
 	s.log.Info().
 		Str("listen", srv.Addr).
 		Str("url", fmt.Sprintf("http://localhost:%d", s.wsPort)).
@@ -1203,20 +1261,11 @@ func (s *LinkSocksServer) Serve(ctx context.Context) error {
 		close(s.ready)
 	})
 
-	// Serve on the already-open listener in the background
-	go func(srv *http.Server, listener net.Listener) {
-		defer func() {
-			if r := recover(); r != nil {
-				s.reportError(fmt.Errorf("panic in server ListenAndServe: %v", r))
-			}
-		}()
-		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
-			s.reportError(err)
-		}
-	}(srv, listener)
-
-	// Block until context is done
-	<-ctx.Done()
+	stopClose := context.AfterFunc(ctx, func() { _ = srv.Close() })
+	defer stopClose()
+	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
 	return ctx.Err()
 }
 
@@ -1502,26 +1551,18 @@ func (s *LinkSocksServer) authenticateWebSocketClient(wsConn *WSConn, r *http.Re
 	return auth, true
 }
 
-// startReverseSocksServer pre-starts the SOCKS server for a reverse
-// (provider) client. GetListener synchronously ensures the port is bound;
-// runSocksServer reuses the same listener.
+// startReverseSocksServer binds the local listener before the provider is
+// registered, so successful startup makes the port immediately available.
 func (s *LinkSocksServer) startReverseSocksServer(ctx context.Context, token string, wsConn *WSConn) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	socksPort := s.tokens[token]
-	_, exists := s.socksTasks[socksPort]
-	if socksPort > 0 && !exists {
-		if _, err := s.socketManager.GetListener(socksPort); err != nil {
-			s.log.Warn().Err(err).Int("port", socksPort).Msg("Failed to pre-bind SOCKS listener")
-		}
-		ctx, cancel := context.WithCancel(ctx)
-		s.socksTasks[socksPort] = cancel
-		go func() {
-			if err := s.runSocksServer(ctx, token, socksPort); err != nil {
-				s.log.Debug().Err(err).Int("port", socksPort).Msg("SOCKS server error")
-			}
-		}()
+	if socksPort <= 0 || s.closed {
+		return
 	}
-	s.mu.Unlock()
+	if err := s.startSocksTaskLocked(ctx, token, socksPort); err != nil {
+		s.log.Warn().Err(err).Int("port", socksPort).Msg("SOCKS server error")
+	}
 }
 
 // registerWebSocketClient sends the success auth response, publishes the
@@ -1569,12 +1610,12 @@ func (s *LinkSocksServer) registerWebSocketClient(auth *wsClientAuth, wsConn *WS
 		// Handle reverse proxy client
 		s.log.Info().Str("client_id", auth.clientID.String()).Str("client_ip", wsConn.GetClientIP()).Msg("Reverse client authenticated")
 		// Notify connectors about new reverse client
-		s.broadcastPartnersToConnectors()
+		s.broadcastPartnersToConnectors("", uuid.Nil)
 	case auth.isValidConnector:
 		// Handle connector proxy client
 		s.log.Info().Str("client_id", auth.clientID.String()).Str("client_ip", wsConn.GetClientIP()).Msg("Connector client authenticated")
 		// Notify reverse clients about new connector
-		s.broadcastPartnersToReverseClients(auth.reverseToken)
+		s.broadcastPartnersToReverseClients(auth.reverseToken, uuid.Nil)
 	default:
 		// Handle forward proxy client
 		s.log.Info().Str("client_id", auth.clientID.String()).Str("client_ip", wsConn.GetClientIP()).Msg("Forward client authenticated")
@@ -1590,14 +1631,8 @@ func (s *LinkSocksServer) registerWebSocketClient(auth *wsClientAuth, wsConn *WS
 
 	// Send initial partner status for connector clients
 	if auth.isValidConnector {
-		// Count total reverse clients for this token
-		reverseCount := 0
 		s.mu.RLock()
-		for token := range s.tokens {
-			if clients, ok := s.tokenClients[token]; ok {
-				reverseCount += len(clients)
-			}
-		}
+		reverseCount := len(s.tokenClients[auth.reverseToken])
 		s.mu.RUnlock()
 
 		// Send partners message
@@ -1665,7 +1700,7 @@ func (s *LinkSocksServer) handleCommonDispatcherMessage(msg BaseMessage, ws *WSC
 	switch m := msg.(type) {
 	case LogMessage:
 		if s.directEnable && s.clientHelloIndicatesDirectSupport(m) {
-			s.markClientSupportsDirect(clientID)
+			s.markClientSupportsDirect(clientID, m)
 			s.sendKnownPeerDirectCapabilities(clientID, ws)
 		}
 
@@ -2067,16 +2102,7 @@ func (s *LinkSocksServer) connectorMessageDispatcher(ctx context.Context, ws *WS
 
 		case DisconnectMessage:
 			go func(m DisconnectMessage) {
-				// Forward message and clean up channel mappings
-				s.connCache.mu.RLock()
-				targetWS, exists := s.connCache.channelIDToConnector[m.ChannelID]
-				s.connCache.mu.RUnlock()
-				if exists {
-					s.relay.logMessage(m, "send", ws.Label())
-					if err := targetWS.WriteMessage(m); err != nil {
-						s.log.Debug().Err(err).Msg("Failed to forward disconnect message")
-					}
-				}
+				s.forwardChannelControl(m.ChannelID, ws, m)
 				s.cleanupConnectorChannel(m.ChannelID)
 			}(m)
 		}
@@ -2113,6 +2139,8 @@ func (s *LinkSocksServer) cleanupConnection(clientID uuid.UUID, token string) {
 	// a connector leaves. Partners counts must update on both connect and disconnect.
 	var notifyConnectors bool
 	var notifyReverseToken string
+	var departedSession uuid.UUID
+	var departedToken string
 
 	s.mu.Lock()
 	// Get client IP from the connection
@@ -2124,6 +2152,8 @@ func (s *LinkSocksServer) cleanupConnection(clientID uuid.UUID, token string) {
 	// Prefer role recorded at authentication time.
 	if meta, ok := s.clientMeta[clientID]; ok && meta != nil {
 		role = meta.Role
+		departedSession = meta.DirectSessionID
+		departedToken = meta.InternalToken
 		switch meta.Role {
 		case directClientRoleReverse:
 			notifyConnectors = true
@@ -2162,14 +2192,23 @@ func (s *LinkSocksServer) cleanupConnection(clientID uuid.UUID, token string) {
 	// Clean up client connection
 	delete(s.clients, clientID)
 	delete(s.clientMeta, clientID)
+	if departedSession != uuid.Nil {
+		for _, meta := range s.clientMeta {
+			if meta != nil && meta.InternalToken == departedToken && meta.Role == role &&
+				meta.DirectSessionID == departedSession {
+				departedSession = uuid.Nil
+				break
+			}
+		}
+	}
 	s.mu.Unlock()
 
 	// Broadcast outside the lock to avoid deadlock
 	if notifyConnectors {
-		s.broadcastPartnersToConnectors()
+		s.broadcastPartnersToConnectors(departedToken, departedSession)
 	}
 	if notifyReverseToken != "" {
-		s.broadcastPartnersToReverseClients(notifyReverseToken)
+		s.broadcastPartnersToReverseClients(notifyReverseToken, departedSession)
 	}
 
 	// Established channels on a departed connector/provider link survive
@@ -2189,8 +2228,31 @@ func (s *LinkSocksServer) cleanupConnection(clientID uuid.UUID, token string) {
 // at the fresh connection. The previous link's channels keep their provider
 // mapping while the connector is away; once it returns, provider replies must
 // flow to the new link immediately instead of hitting the dead one.
+func (s *LinkSocksServer) connectorTokenForLink(reverseToken string, ws *WSConn) string {
+	if ws == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for clientID, client := range s.clients {
+		if client != ws {
+			continue
+		}
+		meta := s.clientMeta[clientID]
+		if meta == nil || meta.Role != directClientRoleConnector || meta.ReverseToken != reverseToken {
+			return ""
+		}
+		return meta.InternalToken
+	}
+	return ""
+}
+
 func (s *LinkSocksServer) rebindConnectorChannels(reverseToken string, ws *WSConn) {
 	if ws == nil {
+		return
+	}
+	connectorToken := s.connectorTokenForLink(reverseToken, ws)
+	if connectorToken == "" {
 		return
 	}
 	s.connCache.mu.RLock()
@@ -2207,6 +2269,11 @@ func (s *LinkSocksServer) rebindConnectorChannels(reverseToken string, ws *WSCon
 	for _, id := range ids {
 		s.connCache.mu.Lock()
 		cur := s.connCache.channelIDToConnector[id]
+		if s.connCache.channelIDToConnectorToken[id] != connectorToken {
+			s.connCache.mu.Unlock()
+			continue
+		}
+
 		// A connector link may be gone without the server noticing yet (no
 		// pong within the staleness window): only a genuinely live link keeps
 		// its channel mappings.
@@ -2252,16 +2319,20 @@ func (s *LinkSocksServer) scheduleChannelGraceCleanup(ws *WSConn, grace time.Dur
 		id := id
 		time.AfterFunc(grace, func() {
 			s.connCache.mu.RLock()
-			stillDead := s.connCache.channelIDToConnector[id] == ws || s.connCache.channelIDToClient[id] == ws
-			peer := s.connCache.channelIDToConnector[id]
-			if peer == nil {
-				peer = s.connCache.channelIDToClient[id]
+			connector := s.connCache.channelIDToConnector[id]
+			provider := s.connCache.channelIDToClient[id]
+			stillDead := connector == ws || provider == ws
+			var peer *WSConn
+			if connector == ws {
+				peer = provider
+			} else if provider == ws {
+				peer = connector
 			}
 			s.connCache.mu.RUnlock()
 			if !stillDead {
 				return
 			}
-			if peer != nil {
+			if peer != nil && peer != ws {
 				disc := DisconnectMessage{ChannelID: id, Error: "peer link expired"}
 				s.relay.logMessage(disc, "send", peer.Label())
 				if err := peer.WriteMessage(disc); err != nil {
@@ -2274,26 +2345,16 @@ func (s *LinkSocksServer) scheduleChannelGraceCleanup(ws *WSConn, grace time.Dur
 	}
 }
 
-// broadcastPartnersToConnectors sends the current number of reverse clients to all connectors
-func (s *LinkSocksServer) broadcastPartnersToConnectors() {
+// broadcastPartnersToConnectors sends each connector the current number of providers for its reverse token.
+func (s *LinkSocksServer) broadcastPartnersToConnectors(departedToken string, departedSession uuid.UUID) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	// Count total reverse clients
-	reverseCount := 0
-	for token := range s.tokens {
-		if clients, ok := s.tokenClients[token]; ok {
-			reverseCount += len(clients)
+	for connectorToken, reverseToken := range s.connectorTokens {
+		partnersMsg := PartnersMessage{Count: len(s.tokenClients[reverseToken])}
+		if departedSession != uuid.Nil && reverseToken == departedToken {
+			partnersMsg.DepartedSessionID = &departedSession
 		}
-	}
-
-	// Create partners message
-	partnersMsg := PartnersMessage{
-		Count: reverseCount,
-	}
-
-	// Send to all connector clients
-	for connectorToken := range s.connectorTokens {
 		if clients, ok := s.tokenClients[connectorToken]; ok {
 			for _, client := range clients {
 				s.relay.logMessage(partnersMsg, "send", client.Conn.Label())
@@ -2306,7 +2367,7 @@ func (s *LinkSocksServer) broadcastPartnersToConnectors() {
 }
 
 // broadcastPartnersToReverseClients sends the current number of connectors to all reverse clients for a given token
-func (s *LinkSocksServer) broadcastPartnersToReverseClients(reverseToken string) {
+func (s *LinkSocksServer) broadcastPartnersToReverseClients(reverseToken string, departedSession uuid.UUID) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2323,6 +2384,9 @@ func (s *LinkSocksServer) broadcastPartnersToReverseClients(reverseToken string)
 	// Create partners message
 	partnersMsg := PartnersMessage{
 		Count: connectorCount,
+	}
+	if departedSession != uuid.Nil {
+		partnersMsg.DepartedSessionID = &departedSession
 	}
 
 	// Send to all reverse clients
@@ -2442,6 +2506,7 @@ func (s *LinkSocksServer) startConnectorPumpV2(m ChannelOpenMessage, ws *WSConn,
 }
 
 func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initialResume bool, ws *WSConn, reverseToken string, connCtx context.Context) {
+	connectorToken := s.connectorTokenForLink(reverseToken, ws)
 	go func() {
 		m := spec.channelID
 		// A resume on a reconnected connector link must not start a second
@@ -2450,6 +2515,9 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 		if s.connCache.pumpActive[m] {
 			if initialResume {
 				s.connCache.channelIDToConnector[m] = ws
+			}
+			if connectorToken != "" {
+				s.connCache.channelIDToConnectorToken[m] = connectorToken
 			}
 			s.connCache.mu.Unlock()
 			return
@@ -2546,6 +2614,9 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 			s.connCache.mu.Lock()
 			if cur := s.connCache.channelIDToConnector[m]; cur == nil || cur == ws {
 				s.connCache.channelIDToConnector[m] = ws
+			}
+			if connectorToken != "" {
+				s.connCache.channelIDToConnectorToken[m] = connectorToken
 			}
 			s.connCache.channelIDToClient[m] = reverseWS
 			if !containsChannelID(s.connCache.tokenCache[reverseToken], m) {
@@ -2844,6 +2915,20 @@ func (s *LinkSocksServer) cleanupConnectorChannel(channelID uuid.UUID) {
 	s.connCache.mu.Lock()
 	delete(s.connCache.channelIDToClient, channelID)
 	delete(s.connCache.channelIDToConnector, channelID)
+	delete(s.connCache.channelIDToConnectorToken, channelID)
+	for token, ids := range s.connCache.tokenCache {
+		filtered := ids[:0]
+		for _, id := range ids {
+			if id != channelID {
+				filtered = append(filtered, id)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(s.connCache.tokenCache, token)
+		} else if len(filtered) != len(ids) {
+			s.connCache.tokenCache[token] = filtered
+		}
+	}
 	if od, ok := s.connCache.orphanQueues[channelID]; ok {
 		// Closing the queue is safe: buffered sends hold the cache lock, so
 		// a concurrent sender cannot write to a closed channel.
@@ -3051,30 +3136,91 @@ func (s *LinkSocksServer) rejectConnectRequest(ws *WSConn, m ConnectMessage, rea
 }
 
 // runSocksServer runs a SOCKS5 server for a specific token and port
+// startSocksTaskLocked acquires one listener reference for the entire task.
+// The caller holds s.mu. Binding failures never enter the task registry.
+func (s *LinkSocksServer) startSocksTaskLocked(ctx context.Context, token string, socksPort int) error {
+	if s.closed {
+		return errors.New("server is closed")
+	}
+	if task := s.socksTasks[socksPort]; task != nil {
+		select {
+		case <-task.done:
+			delete(s.socksTasks, socksPort)
+		default:
+			return nil
+		}
+	}
+	listener, err := s.socketManager.GetListener(socksPort)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	task := &socksTask{cancel: cancel, done: make(chan struct{})}
+	s.socksTasks[socksPort] = task
+	go func() {
+		err := s.serveSocksListener(ctx, token, listener)
+		s.socketManager.ReleaseListener(socksPort)
+		cancel()
+		close(task.done)
+		s.mu.Lock()
+		if s.socksTasks[socksPort] == task {
+			delete(s.socksTasks, socksPort)
+		}
+		s.mu.Unlock()
+		if err != nil {
+			s.log.Warn().Err(err).Int("port", socksPort).Msg("SOCKS server error")
+		}
+	}()
+	return nil
+}
+
+// stopSocksTaskLocked waits for the accept loop to release its listener before
+// the port can be assigned to another token. The worker signals done before
+// acquiring s.mu to remove its registry entry.
+func (s *LinkSocksServer) stopSocksTaskLocked(port int) {
+	if task := s.socksTasks[port]; task != nil {
+		task.cancel()
+		<-task.done
+		delete(s.socksTasks, port)
+	}
+}
+
 func (s *LinkSocksServer) runSocksServer(ctx context.Context, token string, socksPort int) error {
 	listener, err := s.socketManager.GetListener(socksPort)
 	if err != nil {
 		return err
 	}
 	defer s.socketManager.ReleaseListener(socksPort)
+	return s.serveSocksListener(ctx, token, listener)
+}
 
+func (s *LinkSocksServer) serveSocksListener(ctx context.Context, token string, listener net.Listener) error {
 	s.log.Debug().Str("addr", listener.Addr().String()).Msg("Local proxy server started (SOCKS5 + HTTP)")
 
-	go func() {
-		<-ctx.Done()
-		listener.(*net.TCPListener).SetDeadline(time.Now())
-		s.socketManager.ReleaseListener(socksPort)
+	tcpListener := listener.(*net.TCPListener)
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = tcpListener.SetDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+		_ = tcpListener.SetDeadline(time.Time{})
 	}()
 
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				listener.(*net.TCPListener).SetDeadline(time.Time{})
-				return nil // Context cancelled
+				return nil
 			}
-			s.log.Warn().Err(err).Msg("Failed to accept local proxy connection")
-			continue
+			return err
+		}
+		if ctx.Err() != nil {
+			_ = conn.Close()
+			return nil
 		}
 
 		go func(conn net.Conn) {
@@ -3139,14 +3285,9 @@ func (s *LinkSocksServer) Close() {
 		s.waitingMu.Unlock()
 	}
 
-	// Clean up all SOCKS servers
-	if s.socksTasks != nil {
-		for port, cancel := range s.socksTasks {
-			if cancel != nil {
-				cancel()
-			}
-			delete(s.socksTasks, port)
-		}
+	// Stop accept loops before closing the socket manager.
+	for port := range s.socksTasks {
+		s.stopSocksTaskLocked(port)
 	}
 
 	// Clean up all client connections
@@ -3201,15 +3342,5 @@ func (s *LinkSocksServer) GetTokenClientCount(token string) int {
 // re-acquire it: sync.RWMutex is not reentrant and a second RLock while a
 // writer is queued deadlocks (writer-preference RWMutex).
 func (s *LinkSocksServer) getTokenClientCountLocked(token string) int {
-	// Check reverse proxy clients
-	if clients, exists := s.tokenClients[token]; exists {
-		return len(clients)
-	}
-
-	// Check forward proxy clients
-	if _, exists := s.forwardTokens[token]; exists {
-		return len(s.clients)
-	}
-
-	return 0
+	return len(s.tokenClients[token])
 }

@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -250,10 +251,7 @@ func (o *RelayOption) WithDialAccessControl(ac *AccessControl) *RelayOption {
 func (r *Relay) checkEntryAccess(ctx context.Context, host string, port int) error {
 	ac := accessControlFromContext(ctx)
 	if ac == nil {
-		ac = r.entryAC.Load()
-	}
-	if ac == nil {
-		ac = r.option.EntryAccessControl
+		ac = r.EntryAccessControl()
 	}
 	return r.checkRule(ac, host, port)
 }
@@ -261,41 +259,73 @@ func (r *Relay) checkEntryAccess(ctx context.Context, host string, port int) err
 // checkDialAccess verifies a destination before dialing against the
 // relay-wide dial rule.
 func (r *Relay) checkDialAccess(ctx context.Context, host string, port int) error {
-	ac := r.dialAC.Load()
-	if ac == nil {
-		ac = r.option.DialAccessControl
+	return r.checkRule(r.DialAccessControl(), host, port)
+}
+
+type accessControlSnapshot struct {
+	entry *AccessControl
+	dial  *AccessControl
+}
+
+func (r *Relay) updateAccessControls(entry, dial *AccessControl, updateEntry, updateDial bool) {
+	if !updateEntry && !updateDial {
+		return
 	}
-	return r.checkRule(ac, host, port)
+	for {
+		current := r.accessConfig.Load()
+		next := accessControlSnapshot{}
+		if current != nil {
+			next = *current
+		}
+		if updateEntry {
+			next.entry = entry
+		}
+		if updateDial {
+			next.dial = dial
+		}
+		if r.accessConfig.CompareAndSwap(current, &next) {
+			return
+		}
+	}
+}
+
+func (r *Relay) accessControls() (entry, dial *AccessControl) {
+	if current := r.accessConfig.Load(); current != nil {
+		entry, dial = current.entry, current.dial
+	}
+	if entry == nil {
+		entry = r.option.EntryAccessControl
+	}
+	if dial == nil {
+		dial = r.option.DialAccessControl
+	}
+	return entry, dial
 }
 
 // SetEntryAccessControl replaces the server-wide entry rule at runtime. Nil
 // restores the option value.
 func (r *Relay) SetEntryAccessControl(ac *AccessControl) {
-	r.entryAC.Store(ac)
+	r.updateAccessControls(ac, nil, true, false)
 }
 
 // SetDialAccessControl replaces the server-wide dial rule at runtime. Nil
 // restores the option value.
 func (r *Relay) SetDialAccessControl(ac *AccessControl) {
-	r.dialAC.Store(ac)
+	r.updateAccessControls(nil, ac, false, true)
 }
 
 // EntryAccessControl returns the effective server-wide entry rule: the runtime
 // value if set, otherwise the option value.
 func (r *Relay) EntryAccessControl() *AccessControl {
-	if ac := r.entryAC.Load(); ac != nil {
-		return ac
-	}
-	return r.option.EntryAccessControl
+	entry, _ := r.accessControls()
+	return entry
 }
 
 // DialAccessControl returns the effective server-wide dial rule: the runtime
 // value if set, otherwise the option value.
 func (r *Relay) DialAccessControl() *AccessControl {
-	if ac := r.dialAC.Load(); ac != nil {
-		return ac
-	}
-	return r.option.DialAccessControl
+	_, dial := r.accessControls()
+	return dial
 }
 
 func (r *Relay) checkRule(ac *AccessControl, host string, port int) error {
@@ -340,6 +370,8 @@ type Relay struct {
 	lastActivity         sync.Map // map[uuid.UUID]time.Time
 	option               *RelayOption
 	done                 chan struct{}
+	closeOnce            sync.Once
+	workerWG             sync.WaitGroup
 	connectionSuccessMap sync.Map
 	bufferPool           sync.Pool      // Buffer pool for reusing byte slices
 	cleanupQueue         chan uuid.UUID // Channel for delayed cleanup tasks
@@ -354,11 +386,9 @@ type Relay struct {
 	orphanMu   sync.Mutex
 	orphanData map[uuid.UUID]*orphanData
 
-	// Runtime-updatable server-wide rules. When set via SetEntryAccessControl /
-	// SetDialAccessControl they override the option values; nil falls back to
-	// the option. The server-side access-control API updates these at runtime.
-	entryAC atomic.Pointer[AccessControl]
-	dialAC  atomic.Pointer[AccessControl]
+	// Runtime overrides are published as one immutable snapshot. Nil rules
+	// fall back to the corresponding option values.
+	accessConfig atomic.Pointer[accessControlSnapshot]
 }
 
 // transportDownError marks a write failure caused by the transport link
@@ -523,10 +553,17 @@ func NewRelay(logger zerolog.Logger, option *RelayOption) *Relay {
 		},
 	}
 
-	go r.channelCleaner()
-	// Start cleanup workers
+	r.workerWG.Add(1)
+	go func() {
+		defer r.workerWG.Done()
+		r.channelCleaner()
+	}()
 	for i := 0; i < 4; i++ {
-		go r.cleanupWorker()
+		r.workerWG.Add(1)
+		go func() {
+			defer r.workerWG.Done()
+			r.cleanupWorker()
+		}()
 	}
 
 	return r
@@ -715,12 +752,28 @@ func (r *Relay) HandleTCPConnection(ctx context.Context, ws MessageWriter, reque
 	return r.HandleRemoteTCPForward(childCtx, ws, conn, request.ChannelID)
 }
 
-// dialViaSocks5 establishes a connection through an upstream SOCKS5 proxy
-func (r *Relay) dialViaSocks5(targetAddr string) (net.Conn, error) {
-	// Connect to SOCKS5 proxy
-	proxyConn, err := net.DialTimeout("tcp", r.option.UpstreamProxy, r.option.ConnectTimeout)
+func (r *Relay) dialUpstreamProxy() (net.Conn, error) {
+	var deadline time.Time
+	if r.option.ConnectTimeout > 0 {
+		deadline = time.Now().Add(r.option.ConnectTimeout)
+	}
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.Dial("tcp", r.option.UpstreamProxy)
 	if err != nil {
 		return nil, fmt.Errorf("connect to proxy error: %w", err)
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// dialViaSocks5 establishes a connection through an upstream SOCKS5 proxy
+func (r *Relay) dialViaSocks5(targetAddr string) (net.Conn, error) {
+	proxyConn, err := r.dialUpstreamProxy()
+	if err != nil {
+		return nil, err
 	}
 
 	// Negotiate with SOCKS5 proxy
@@ -735,22 +788,24 @@ func (r *Relay) dialViaSocks5(targetAddr string) (net.Conn, error) {
 		return nil, fmt.Errorf("socks5 connect error: %w", err)
 	}
 
+	if err := proxyConn.SetDeadline(time.Time{}); err != nil {
+		proxyConn.Close()
+		return nil, err
+	}
 	return proxyConn, nil
 }
 
 // socks5Handshake performs SOCKS5 protocol handshake with authentication if needed
 func (r *Relay) socks5Handshake(conn net.Conn) error {
-	// Initial handshake
+	method := byte(0x00)
 	if r.option.UpstreamUsername != "" && r.option.UpstreamPassword != "" {
-		// Auth required
-		if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
-			return err
+		if len(r.option.UpstreamUsername) > 255 || len(r.option.UpstreamPassword) > 255 {
+			return fmt.Errorf("SOCKS5 credentials exceed 255 bytes")
 		}
-	} else {
-		// No auth
-		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-			return err
-		}
+		method = 0x02
+	}
+	if _, err := conn.Write([]byte{0x05, 0x01, method}); err != nil {
+		return err
 	}
 
 	// Read response
@@ -763,13 +818,11 @@ func (r *Relay) socks5Handshake(conn net.Conn) error {
 		return fmt.Errorf("invalid socks version: %d", response[0])
 	}
 
-	// Handle authentication if required
-	if response[1] == 0x02 {
-		if err := r.socks5Auth(conn); err != nil {
-			return err
-		}
-	} else if response[1] != 0x00 {
-		return fmt.Errorf("unsupported auth method: %d", response[1])
+	if response[1] != method {
+		return fmt.Errorf("unexpected SOCKS5 auth method: %d", response[1])
+	}
+	if method == 0x02 {
+		return r.socks5Auth(conn)
 	}
 
 	return nil
@@ -813,8 +866,11 @@ func (r *Relay) socks5Connect(conn net.Conn, targetAddr string) error {
 	}
 
 	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return err
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid SOCKS5 target port: %q", portStr)
+	}
+	if len(host) == 0 || len(host) > 255 {
+		return fmt.Errorf("invalid SOCKS5 target host length: %d", len(host))
 	}
 
 	// Prepare connect request
@@ -858,6 +914,10 @@ func (r *Relay) socks5Connect(conn net.Conn, targetAddr string) error {
 		return fmt.Errorf("connection failed: %d", response[1])
 	}
 
+	if response[2] != 0x00 {
+		return fmt.Errorf("invalid SOCKS5 reserved byte: %d", response[2])
+	}
+
 	// Skip the rest of the response (bound address and port)
 	switch response[3] {
 	case 0x01:
@@ -866,10 +926,15 @@ func (r *Relay) socks5Connect(conn net.Conn, targetAddr string) error {
 		domainLen := make([]byte, 1)
 		_, err = io.ReadFull(conn, domainLen)
 		if err == nil {
+			if domainLen[0] == 0 {
+				return fmt.Errorf("empty SOCKS5 bound domain")
+			}
 			_, err = io.ReadFull(conn, make([]byte, int(domainLen[0])+2)) // Domain + Port
 		}
 	case 0x04:
 		_, err = io.ReadFull(conn, make([]byte, 16+2)) // IPv6 + Port
+	default:
+		return fmt.Errorf("unsupported SOCKS5 bound address type: %d", response[3])
 	}
 
 	return err
@@ -877,10 +942,9 @@ func (r *Relay) socks5Connect(conn net.Conn, targetAddr string) error {
 
 // dialViaHTTP establishes a connection through an HTTP CONNECT proxy
 func (r *Relay) dialViaHTTP(targetAddr string) (net.Conn, error) {
-	// Connect to HTTP proxy
-	proxyConn, err := net.DialTimeout("tcp", r.option.UpstreamProxy, r.option.ConnectTimeout)
+	proxyConn, err := r.dialUpstreamProxy()
 	if err != nil {
-		return nil, fmt.Errorf("connect to proxy error: %w", err)
+		return nil, err
 	}
 
 	// Build CONNECT request
@@ -901,24 +965,22 @@ func (r *Relay) dialViaHTTP(targetAddr string) (net.Conn, error) {
 		return nil, fmt.Errorf("write CONNECT request error: %w", err)
 	}
 
-	// Read response
-	response := make([]byte, 1024)
-	n, err := proxyConn.Read(response)
+	buffered := newBufferedConn(proxyConn)
+	response, err := http.ReadResponse(buffered.Reader(), &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		proxyConn.Close()
 		return nil, fmt.Errorf("read CONNECT response error: %w", err)
 	}
-
-	// Parse response status
-	responseStr := string(response[:n])
-	if !strings.Contains(responseStr, "200") {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		proxyConn.Close()
-		// Extract status line for error message
-		statusLine := strings.Split(responseStr, "\r\n")[0]
-		return nil, fmt.Errorf("HTTP CONNECT failed: %s", statusLine)
+		return nil, fmt.Errorf("HTTP CONNECT failed: %s", response.Status)
+	}
+	if err := proxyConn.SetDeadline(time.Time{}); err != nil {
+		proxyConn.Close()
+		return nil, err
 	}
 
-	return proxyConn, nil
+	return buffered, nil
 }
 
 // base64Encode encodes data to base64 string
@@ -1112,6 +1174,14 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 			return fmt.Errorf("write auth success response error: %w", err)
 		}
 	} else {
+		if !slices.Contains(methods, byte(0x00)) {
+			_, err := socksConn.Write([]byte{0x05, 0xff})
+			socksConn.Close()
+			if err != nil {
+				return fmt.Errorf("write auth method error: %w", err)
+			}
+			return fmt.Errorf("no acceptable SOCKS authentication method")
+		}
 		// No authentication required
 		if _, err := socksConn.Write([]byte{0x05, 0x00}); err != nil {
 			return fmt.Errorf("write auth response error: %w", err)
@@ -1511,6 +1581,71 @@ func (r *Relay) HandleRemoteTCPForward(ctx context.Context, ws MessageWriter, re
 	}
 }
 
+func parseSOCKSUDPDatagram(packet []byte) (string, int, []byte, error) {
+	if len(packet) < 4 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
+		return "", 0, nil, fmt.Errorf("invalid SOCKS UDP header")
+	}
+	offset := 4
+	var host string
+	var addressLength int
+	switch packet[3] {
+	case 0x01:
+		addressLength = 4
+	case 0x03:
+		if len(packet) < 5 || packet[4] == 0 {
+			return "", 0, nil, fmt.Errorf("invalid SOCKS UDP domain")
+		}
+		addressLength = int(packet[4])
+		offset++
+	case 0x04:
+		addressLength = 16
+	default:
+		return "", 0, nil, fmt.Errorf("unsupported SOCKS UDP address type")
+	}
+	end := offset + addressLength
+	if len(packet) < end+2 {
+		return "", 0, nil, fmt.Errorf("truncated SOCKS UDP datagram")
+	}
+	if packet[3] == 0x03 {
+		host = string(packet[offset:end])
+	} else {
+		host = net.IP(packet[offset:end]).String()
+	}
+	port := int(binary.BigEndian.Uint16(packet[end : end+2]))
+	if port == 0 {
+		return "", 0, nil, fmt.Errorf("invalid SOCKS UDP destination port")
+	}
+	return host, port, packet[end+2:], nil
+}
+
+func (r *Relay) resolveUDPTarget(ctx context.Context, host string, port int) (*net.UDPAddr, error) {
+	if host == "" || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid UDP destination")
+	}
+	var addresses []net.IPAddr
+	if ip := net.ParseIP(host); ip != nil {
+		addresses = []net.IPAddr{{IP: ip}}
+	} else {
+		resolveCtx := ctx
+		if r.option.ConnectTimeout > 0 {
+			var cancel context.CancelFunc
+			resolveCtx, cancel = context.WithTimeout(ctx, r.option.ConnectTimeout)
+			defer cancel()
+		}
+		var err error
+		addresses, err = net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, address := range addresses {
+		if r.checkDialAccess(ctx, address.IP.String(), port) == nil {
+			return &net.UDPAddr{IP: address.IP, Port: port, Zone: address.Zone}, nil
+		}
+	}
+	return nil, fmt.Errorf("no permitted UDP destination for %s:%d", host, port)
+}
+
 // HandleRemoteUDPForward handles remote UDP forwarding
 func (r *Relay) HandleRemoteUDPForward(ctx context.Context, ws MessageWriter, udpConn *net.UDPConn, channelID uuid.UUID) error {
 	channel, ok := r.logicalChannel(channelID)
@@ -1567,37 +1702,16 @@ func (r *Relay) HandleRemoteUDPForward(ctx context.Context, ws MessageWriter, ud
 				// Update activity time
 				r.updateActivityTime(channelID)
 
-				// Resolve domain name if necessary
-				var targetIP net.IP
-				if ip := net.ParseIP(dataMsg.TargetAddr); ip != nil {
-					targetIP = ip
-				} else {
-					// Attempt to resolve domain name
-					addrs, err := net.LookupHost(dataMsg.TargetAddr)
-					if err != nil {
-						r.log.Debug().
-							Err(err).
-							Str("domain", dataMsg.TargetAddr).
-							Msg("Failed to resolve domain name")
-						continue
+				targetAddr, err := r.resolveUDPTarget(ctx, dataMsg.TargetAddr, dataMsg.TargetPort)
+				if err != nil {
+					r.log.Debug().Err(err).Str("address", dataMsg.TargetAddr).Int("port", dataMsg.TargetPort).Msg("Dropping UDP datagram")
+					if dataMsg.Sequence != 0 {
+						_ = channel.acknowledgeMessage(dataMsg.Sequence)
 					}
-					// Parse the first resolved address
-					targetIP = net.ParseIP(addrs[0])
-					if targetIP == nil {
-						r.log.Debug().
-							Str("addr", addrs[0]).
-							Str("domain", dataMsg.TargetAddr).
-							Msg("Failed to parse resolved IP address")
-						continue
-					}
+					continue
 				}
 
-				targetAddr := &net.UDPAddr{
-					IP:   targetIP,
-					Port: dataMsg.TargetPort,
-				}
-
-				_, err := udpConn.WriteToUDP(dataMsg.Data, targetAddr)
+				_, err = udpConn.WriteToUDP(dataMsg.Data, targetAddr)
 				if err != nil {
 					errChan <- fmt.Errorf("udp write error: %w", err)
 					return
@@ -1855,66 +1969,37 @@ func (r *Relay) HandleSocksUDPForward(ctx context.Context, ws MessageWriter, udp
 				return
 			}
 
-			r.udpClientAddrs.Store(channelID, remoteAddr)
-
-			// Parse SOCKS UDP header
-			if n > 3 { // Minimal UDP header
-				atyp := buffer[3]
-				var targetAddr string
-				var targetPort int
-				var payload []byte
-
-				switch atyp {
-				case 0x01: // IPv4
-					addrBytes := buffer[4:8]
-					targetAddr = net.IP(addrBytes).String()
-					portBytes := buffer[8:10]
-					targetPort = int(binary.BigEndian.Uint16(portBytes))
-					payload = buffer[10:n]
-				case 0x03: // Domain
-					addrLen := int(buffer[4])
-					addrBytes := buffer[5 : 5+addrLen]
-					targetAddr = string(addrBytes)
-					portBytes := buffer[5+addrLen : 7+addrLen]
-					targetPort = int(binary.BigEndian.Uint16(portBytes))
-					payload = buffer[7+addrLen : n]
-				case 0x04: // IPv6
-					addrBytes := buffer[4:20]
-					targetAddr = net.IP(addrBytes).String()
-					portBytes := buffer[20:22]
-					targetPort = int(binary.BigEndian.Uint16(portBytes))
-					payload = buffer[22:n]
-				default:
-					r.log.Trace().Msg("Cannot parse UDP packet from associated port")
-					continue
-				}
-
-				if err := r.checkEntryAccess(ctx, targetAddr, targetPort); err != nil {
-					r.log.Warn().Str("address", targetAddr).Int("port", targetPort).Msg("UDP packet blocked by access control")
-					continue
-				}
-
-				// Update activity time
-				r.updateActivityTime(channelID)
-
-				msg := DataMessage{
-					Protocol:    "udp",
-					ChannelID:   channelID,
-					Data:        payload,
-					TargetAddr:  targetAddr,
-					TargetPort:  targetPort,
-					Compression: r.determineCompression(len(payload)),
-				}
-				r.logMessage(msg, "send", ws.Label())
-				if err := ws.WriteMessage(msg); err != nil {
-					// Log the error but don't immediately exit - client may have disconnected
-					// but we should still handle any remaining UDP packets gracefully
-					r.log.Warn().Err(err).Msg("Failed to send UDP response to client")
-					errChan <- fmt.Errorf("websocket write error: %w", err)
-					return
-				}
-				r.log.Trace().Int("size", len(payload)).Msg("Sent UDP data to WebSocket")
+			targetAddr, targetPort, payload, err := parseSOCKSUDPDatagram(buffer[:n])
+			if err != nil {
+				r.log.Trace().Err(err).Msg("Invalid SOCKS UDP datagram")
+				continue
 			}
+			if err := r.checkEntryAccess(ctx, targetAddr, targetPort); err != nil {
+				r.log.Warn().Str("address", targetAddr).Int("port", targetPort).Msg("UDP packet blocked by access control")
+				continue
+			}
+			// An association retains its original UDP endpoint until its TCP control connection closes.
+			bound, _ := r.udpClientAddrs.LoadOrStore(channelID, remoteAddr)
+			if bound.(*net.UDPAddr).AddrPort() != remoteAddr.AddrPort() {
+				continue
+			}
+
+			r.updateActivityTime(channelID)
+			msg := DataMessage{
+				Protocol:    "udp",
+				ChannelID:   channelID,
+				Data:        payload,
+				TargetAddr:  targetAddr,
+				TargetPort:  targetPort,
+				Compression: r.determineCompression(len(payload)),
+			}
+			r.logMessage(msg, "send", ws.Label())
+			if err := ws.WriteMessage(msg); err != nil {
+				r.log.Warn().Err(err).Msg("Failed to send UDP data to remote peer")
+				errChan <- fmt.Errorf("websocket write error: %w", err)
+				return
+			}
+			r.log.Trace().Int("size", len(payload)).Msg("Sent UDP data to WebSocket")
 		}
 	}()
 
@@ -2035,39 +2120,62 @@ func (r *Relay) logMessage(msg BaseMessage, direction string, label string) {
 
 // Close gracefully shuts down the Relay
 func (r *Relay) Close() {
-	r.log.Trace().Msg("Closing relay")
-	close(r.done)
-
-	// Cancel all active TCP channels
-	r.tcpChannels.Range(func(key, value interface{}) bool {
-		if cancel, ok := value.(context.CancelFunc); ok {
-			cancel()
+	r.closeOnce.Do(func() {
+		r.log.Trace().Msg("Closing relay")
+		close(r.done)
+		r.workerWG.Wait()
+		if r.secure != nil {
+			r.secure.closeAll()
 		}
-		r.tcpChannels.Delete(key)
-		return true
-	})
 
-	// Cancel all active UDP channels
-	r.udpChannels.Range(func(key, value interface{}) bool {
-		if cancel, ok := value.(context.CancelFunc); ok {
-			cancel()
+		r.logicalChannels.Range(func(key, value interface{}) bool {
+			if channel, ok := value.(*logicalChannel); ok {
+				channel.Close()
+			}
+			r.logicalChannels.Delete(key)
+			return true
+		})
+		r.orphanMu.Lock()
+		for channelID, orphan := range r.orphanData {
+			if orphan.timer != nil {
+				orphan.timer.Stop()
+			}
+			delete(r.orphanData, channelID)
 		}
-		r.udpChannels.Delete(key)
-		return true
-	})
+		r.orphanMu.Unlock()
 
-	// Clear all maps
-	r.messageQueues.Range(func(key, value interface{}) bool {
-		r.messageQueues.Delete(key)
-		return true
-	})
-	r.udpClientAddrs.Range(func(key, value interface{}) bool {
-		r.udpClientAddrs.Delete(key)
-		return true
-	})
-	r.lastActivity.Range(func(key, value interface{}) bool {
-		r.lastActivity.Delete(key)
-		return true
+		r.tcpChannels.Range(func(key, value interface{}) bool {
+			if cancel, ok := value.(context.CancelFunc); ok {
+				cancel()
+			}
+			r.tcpChannels.Delete(key)
+			return true
+		})
+
+		r.udpChannels.Range(func(key, value interface{}) bool {
+			if cancel, ok := value.(context.CancelFunc); ok {
+				cancel()
+			}
+			r.udpChannels.Delete(key)
+			return true
+		})
+
+		r.messageQueues.Range(func(key, value interface{}) bool {
+			r.messageQueues.Delete(key)
+			return true
+		})
+		r.udpClientAddrs.Range(func(key, value interface{}) bool {
+			r.udpClientAddrs.Delete(key)
+			return true
+		})
+		r.lastActivity.Range(func(key, value interface{}) bool {
+			r.lastActivity.Delete(key)
+			return true
+		})
+		r.connectionSuccessMap.Range(func(key, value interface{}) bool {
+			r.connectionSuccessMap.Delete(key)
+			return true
+		})
 	})
 }
 
@@ -2081,10 +2189,17 @@ func (r *Relay) determineCompression(dataSize int) byte {
 
 // disconnectChannel handles cleanup of channel resources
 func (r *Relay) disconnectChannel(channelID uuid.UUID) {
-	// Queue the channel for delayed cleanup; a saturated queue applies
-	// backpressure instead of spawning one goroutine per channel.
-	r.cleanupQueue <- channelID
-	r.log.Trace().Str("channel_id", channelID.String()).Msg("Queued channel for cleanup")
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	select {
+	case <-r.done:
+		return
+	case r.cleanupQueue <- channelID:
+		r.log.Trace().Str("channel_id", channelID.String()).Msg("Queued channel for cleanup")
+	}
 }
 
 // cleanupWorker processes cleanup tasks from the queue
@@ -2106,7 +2221,13 @@ func (r *Relay) doCleanup(channelID uuid.UUID) {
 	if delay <= 0 {
 		delay = channelCleanupDelay
 	}
-	time.Sleep(delay)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+		return
+	case <-timer.C:
+	}
 	if cancelVal, ok := r.tcpChannels.LoadAndDelete(channelID); ok {
 		if cancel, ok := cancelVal.(context.CancelFunc); ok {
 			cancel()

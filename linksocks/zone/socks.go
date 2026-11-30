@@ -42,13 +42,18 @@ var (
 	errRefused     = errors.New("zone member refused the connection")
 )
 
+type socksStream interface {
+	attach(net.Conn) bool
+	wait()
+	fail()
+}
+
 // socksBackend is the zone connection side of the SOCKS5 server.
 type socksBackend interface {
 	// resolveMember maps a member name to its virtual IPv4 address.
 	resolveMember(name string) (netip.Addr, bool)
-	// connect opens a zone stream to dst:port and hands it the local client
-	// connection. It returns after ACCEPT; wait blocks until the stream ends.
-	connect(ctx context.Context, dst netip.Addr, port uint16, client net.Conn) (wait func(), err error)
+	// connect opens a zone stream to dst:port and returns after ACCEPT.
+	connect(ctx context.Context, dst netip.Addr, port uint16) (socksStream, error)
 	// forwardDatagram tunnels one datagram; the sink receives the replies.
 	forwardDatagram(sink udpSink, client *net.UDPAddr, dst netip.Addr, port uint16, payload []byte)
 	// releaseUDPClient drops VPN NAT state owned by a closed UDP association.
@@ -179,7 +184,7 @@ func (s *socksServer) handle(conn net.Conn) {
 	case socksCommandTCP:
 		s.handleConnect(conn, request)
 	case socksCommandUDP:
-		s.handleAssociate(conn)
+		s.handleAssociate(conn, request)
 	case socksCommandBind:
 		_ = writeSocksReply(conn, socksCommandInvalid)
 	default:
@@ -193,25 +198,38 @@ func (s *socksServer) handleConnect(conn net.Conn, request socksRequest) {
 		_ = writeSocksReply(conn, socksHostUnreach)
 		return
 	}
-	wait, err := s.backend.connect(s.ctx, dst, request.port, conn)
+	stream, err := s.backend.connect(s.ctx, dst, request.port)
 	if err != nil {
 		_ = writeSocksReply(conn, socksReplyFor(err))
 		return
 	}
 	if err := writeSocksReply(conn, socksSucceeded); err != nil {
-		conn.Close()
+		stream.fail()
 		return
 	}
-	wait()
+	if stream.attach(conn) {
+		stream.wait()
+	}
 }
 
-func (s *socksServer) handleAssociate(conn net.Conn) {
+func (s *socksServer) handleAssociate(conn net.Conn, request socksRequest) {
+	peer, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		_ = writeSocksReply(conn, socksGeneralFailure)
+		return
+	}
+	clientIP := peer.Addr().Unmap()
+	if request.atyp == socksAddressIPv4 {
+		if addr, err := netip.ParseAddr(request.address); err == nil && !addr.IsUnspecified() {
+			clientIP = addr
+		}
+	}
 	socket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		_ = writeSocksReply(conn, socksGeneralFailure)
 		return
 	}
-	association := &socksUDP{server: s, socket: socket}
+	association := &socksUDP{server: s, socket: socket, source: netip.AddrPortFrom(clientIP, request.port)}
 	if !s.track(association) {
 		socket.Close()
 		return
@@ -377,6 +395,7 @@ func formatSocksUDPResponse(src netip.Addr, srcPort uint16, payload []byte) []by
 type socksUDP struct {
 	server *socksServer
 	socket *net.UDPConn
+	source netip.AddrPort
 }
 
 func (u *socksUDP) readLoop() {
@@ -392,6 +411,16 @@ func (u *socksUDP) readLoop() {
 		}
 		dst, ok := u.server.resolve(request)
 		if !ok {
+			continue
+		}
+		remote := client.AddrPort()
+		if remote.Addr().Unmap() != u.source.Addr() {
+			continue
+		}
+		if u.source.Port() == 0 {
+			u.source = netip.AddrPortFrom(u.source.Addr(), remote.Port())
+		}
+		if remote.Port() != u.source.Port() {
 			continue
 		}
 		quoted := make([]byte, len(payload))

@@ -23,6 +23,7 @@ type forwardedDatagram struct {
 type stubSocksBackend struct {
 	members    map[string]netip.Addr
 	connectErr error
+	banner     string
 	connected  chan netip.AddrPort
 	forwarded  chan forwardedDatagram
 	released   chan udpSink
@@ -42,14 +43,29 @@ func (b *stubSocksBackend) resolveMember(name string) (netip.Addr, bool) {
 	return addr, ok
 }
 
-func (b *stubSocksBackend) connect(_ context.Context, dst netip.Addr, port uint16, client net.Conn) (func(), error) {
+func (b *stubSocksBackend) connect(_ context.Context, dst netip.Addr, port uint16) (socksStream, error) {
 	if b.connectErr != nil {
 		return nil, b.connectErr
 	}
 	b.connected <- netip.AddrPortFrom(dst, port)
-	done := make(chan struct{})
+	return &stubSocksStream{banner: b.banner, done: make(chan struct{})}, nil
+}
+
+type stubSocksStream struct {
+	banner string
+	done   chan struct{}
+	local  net.Conn
+}
+
+func (s *stubSocksStream) attach(client net.Conn) bool {
+	s.local = client
+	if s.banner != "" {
+		if _, err := io.WriteString(client, s.banner); err != nil {
+			return false
+		}
+	}
 	go func() {
-		defer close(done)
+		defer close(s.done)
 		buffer := make([]byte, 1024)
 		for {
 			n, err := client.Read(buffer)
@@ -61,7 +77,17 @@ func (b *stubSocksBackend) connect(_ context.Context, dst netip.Addr, port uint1
 			}
 		}
 	}()
-	return func() { <-done }, nil
+	return true
+}
+
+func (s *stubSocksStream) wait() {
+	<-s.done
+}
+
+func (s *stubSocksStream) fail() {
+	if s.local != nil {
+		s.local.Close()
+	}
 }
 
 func (b *stubSocksBackend) forwardDatagram(sink udpSink, client *net.UDPAddr, dst netip.Addr, port uint16, payload []byte) {
@@ -120,6 +146,23 @@ func readSocksReply(t *testing.T, conn net.Conn) byte {
 		t.Fatalf("unexpected SOCKS reply %x", reply)
 	}
 	return reply[1]
+}
+
+func TestSocksConnectReplyPrecedesServerBanner(t *testing.T) {
+	backend := newStubSocksBackend()
+	backend.banner = "server banner"
+	conn := startSocksTestServer(t, backend)
+	socksHandshake(t, conn)
+	if _, err := conn.Write(socksConnectRequest(socksCommandTCP, netip.MustParseAddr("10.88.0.2").AsSlice(), socksAddressIPv4, 8080)); err != nil {
+		t.Fatal(err)
+	}
+	if code := readSocksReply(t, conn); code != socksSucceeded {
+		t.Fatalf("CONNECT reply = %d", code)
+	}
+	banner := make([]byte, len(backend.banner))
+	if _, err := io.ReadFull(conn, banner); err != nil || string(banner) != backend.banner {
+		t.Fatalf("banner = %q, %v", banner, err)
+	}
 }
 
 func TestSocksConnectEchoesThroughBackend(t *testing.T) {
@@ -298,6 +341,75 @@ func TestSocksUDPAssociateRoundTrip(t *testing.T) {
 	case <-backend.released:
 	case <-time.After(2 * time.Second):
 		t.Fatal("closing the TCP control connection did not release the UDP association")
+	}
+}
+
+func TestSocksUDPAssociationRejectsOtherClient(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		name := "first-datagram"
+		if explicit {
+			name = "declared-endpoint"
+		}
+		t.Run(name, func(t *testing.T) {
+			backend := newStubSocksBackend()
+			control := startSocksTestServer(t, backend)
+			socksHandshake(t, control)
+			client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			other, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+
+			address := []byte{0, 0, 0, 0}
+			var port uint16
+			if explicit {
+				address = []byte{127, 0, 0, 1}
+				port = uint16(client.LocalAddr().(*net.UDPAddr).Port)
+			}
+			if _, err := control.Write(socksConnectRequest(socksCommandUDP, address, socksAddressIPv4, port)); err != nil {
+				t.Fatal(err)
+			}
+			reply := make([]byte, 10)
+			if _, err := io.ReadFull(control, reply); err != nil || reply[1] != socksSucceeded {
+				t.Fatalf("UDP association reply = %x, %v", reply, err)
+			}
+			relay := &net.UDPAddr{IP: net.IP(reply[4:8]), Port: int(binary.BigEndian.Uint16(reply[8:10]))}
+			send := func(socket *net.UDPConn, payload string) {
+				t.Helper()
+				packet := formatSocksUDPResponse(netip.MustParseAddr("10.88.0.2"), 5353, []byte(payload))
+				if _, err := socket.WriteToUDP(packet, relay); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expect := func(payload string) {
+				t.Helper()
+				select {
+				case got := <-backend.forwarded:
+					if string(got.payload) != payload {
+						t.Fatalf("forwarded %q, want %q", got.payload, payload)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("expected datagram was not forwarded")
+				}
+			}
+			if !explicit {
+				send(client, "first")
+				expect("first")
+			}
+			send(other, "unrelated")
+			send(client, "owned")
+			expect("owned")
+			select {
+			case got := <-backend.forwarded:
+				t.Fatalf("unexpected datagram: %q", got.payload)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
 	}
 }
 

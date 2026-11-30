@@ -281,6 +281,44 @@ func TestPartnersCountOnConnectorDisconnect(t *testing.T) {
 	}, 3*time.Second, 50*time.Millisecond)
 }
 
+func TestConnectorPartnersCountIsScopedToReverseToken(t *testing.T) {
+	server := reverseServer(t, &ProxyTestServerOption{ConnectorToken: "CONNECTOR"})
+	defer server.Close()
+
+	other, err := server.Server.AddReverseToken(nil)
+	require.NoError(t, err)
+	unrelated := reverseClient(t, &ProxyTestClientOption{
+		WSPort: server.WSPort, Token: other.Token, LoggerPrefix: "OTHER",
+	})
+	defer unrelated.Close()
+
+	provider := reverseClient(t, &ProxyTestClientOption{
+		WSPort: server.WSPort, Token: server.Token, LoggerPrefix: "PROV",
+	})
+	connector := forwardClient(t, &ProxyTestClientOption{
+		WSPort: server.WSPort, Token: "CONNECTOR", LoggerPrefix: "CONN",
+	})
+	defer connector.Close()
+	defer provider.Close()
+
+	require.Eventually(t, func() bool {
+		return connector.Client.GetPartnersCount() == 1
+	}, 2*time.Second, 20*time.Millisecond, "initial count includes unrelated providers")
+
+	provider.Close()
+	require.Eventually(t, func() bool {
+		return connector.Client.GetPartnersCount() == 0
+	}, 2*time.Second, 20*time.Millisecond, "disconnect count includes unrelated providers")
+
+	replacement := reverseClient(t, &ProxyTestClientOption{
+		WSPort: server.WSPort, Token: server.Token, LoggerPrefix: "REPLACEMENT",
+	})
+	defer replacement.Close()
+	require.Eventually(t, func() bool {
+		return connector.Client.GetPartnersCount() == 1
+	}, 2*time.Second, 20*time.Millisecond, "reconnect count includes unrelated providers")
+}
+
 func TestPartnersCountOnProviderDisconnect(t *testing.T) {
 	server := reverseServer(t, &ProxyTestServerOption{
 		ConnectorToken: "CONNECTOR",

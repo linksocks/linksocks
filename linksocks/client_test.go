@@ -14,6 +14,140 @@ import (
 	"github.com/rs/zerolog"
 )
 
+func TestDirectRecoveryReportsReadyAfterCooldown(t *testing.T) {
+	received := make(chan BaseMessage, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		raw, err := (&websocket.Upgrader{}).Upgrade(response, request, nil)
+		if err != nil {
+			return
+		}
+		ws := NewWSConn(raw, "peer", zerolog.Nop())
+		defer ws.Close()
+		for {
+			msg, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			received <- msg
+		}
+	}))
+	defer server.Close()
+	raw, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := NewWSConn(raw, "test", zerolog.Nop())
+	c := NewLinkSocksClient("test", DefaultClientOption().WithLogger(zerolog.Nop()))
+	defer c.Close()
+	c.protocolVersion = ProtocolVersionV1
+	c.websockets = []*WSConn{ws}
+	c.directPairSessionID = uuid.New()
+	next := func() BaseMessage {
+		t.Helper()
+		select {
+		case msg := <-received:
+			return msg
+		case <-time.After(time.Second):
+			t.Fatal("status message not received")
+			return nil
+		}
+	}
+	now := time.Now()
+	c.directMarkDegraded(now, 5*time.Second, "test")
+	if msg, ok := next().(DirectStatusMessage); !ok || msg.Status != "degraded" {
+		t.Fatalf("expected degraded status, got %#v", msg)
+	}
+	c.directMarkRecovered(now.Add(time.Millisecond))
+	if err := ws.WriteMessage(LogMessage{Level: LogLevelDebug, Msg: "barrier"}); err != nil {
+		t.Fatal(err)
+	}
+	msg := next()
+	if marker, ok := msg.(LogMessage); !ok || marker.Msg != "barrier" {
+		t.Fatalf("reported recovery before cooldown expired: %#v", msg)
+	}
+	c.directMarkRecovered(now.Add(3 * time.Second))
+	if msg, ok := next().(DirectStatusMessage); !ok || msg.Status != "ready" {
+		t.Fatalf("expected ready after cooldown, got %#v", msg)
+	}
+}
+
+func TestDirectQUICAgentWaitsForProbe(t *testing.T) {
+	local, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	c := NewLinkSocksClient("test", DefaultClientOption().WithLogger(zerolog.Nop()))
+	defer c.Close()
+	c.reconnectDelay = 20 * time.Millisecond
+	c.directProbeConn = local
+	c.directRemoteSessionID = uuid.New()
+	c.directPairRemoteSessionID = c.directRemoteSessionID
+	c.directPairSessionID = minUUID(c.directLocalSessionID, c.directRemoteSessionID)
+	c.directPairSessionSet = true
+	c.directPairKeyReady = true
+	c.directPairSessionKey = make([]byte, 32)
+	c.directPeerReady = true
+	c.directPeerStatusSession = c.directPairSessionID
+	c.directProbing = true
+	addr := peer.LocalAddr().(*net.UDPAddr)
+	c.directRemoteCandidates = []DirectCandidate{{Addr: addr.IP.String(), Port: addr.Port, Kind: "host"}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.directQUICAgent(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	buffer := make([]byte, 2048)
+	_ = peer.SetReadDeadline(time.Now().Add(350 * time.Millisecond))
+	if n, _, err := peer.ReadFromUDP(buffer); err == nil {
+		t.Fatalf("QUIC sent %d bytes while the probe was reading the same UDP socket", n)
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatal(err)
+	}
+
+	c.directMu.Lock()
+	c.directProbing = false
+	c.directMu.Unlock()
+	c.quicNotify()
+	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err := peer.ReadFromUDP(buffer); err != nil {
+		t.Fatalf("QUIC did not begin after probing stopped: %v", err)
+	}
+}
+
+func TestWaitContextStopsBackoffOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() {
+		done <- waitContext(ctx, time.Hour)
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	start := time.Now()
+	cancel()
+	select {
+	case waited := <-done:
+		if waited {
+			t.Fatal("waitContext returned true after cancellation")
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("waitContext did not observe cancellation within %v", time.Since(start))
+	}
+}
+
 func TestDirectResetPeerStateLockedClearsPairing(t *testing.T) {
 	c := &LinkSocksClient{}
 	c.remoteProtocolVersion = ProtocolVersion

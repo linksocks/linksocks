@@ -360,11 +360,11 @@ func (h *APIHandler) handleConfigAccess(w http.ResponseWriter, r *http.Request) 
 
 	switch r.Method {
 	case http.MethodGet:
+		entry, dial := h.server.relay.accessControls()
 		json.NewEncoder(w).Encode(AccessConfigResponse{
-			Entry: h.server.relay.EntryAccessControl().RawRules(),
-			Dial:  h.server.relay.DialAccessControl().RawRules(),
+			Entry: entry.RawRules(),
+			Dial:  dial.RawRules(),
 		})
-
 	case http.MethodPut:
 		var req AccessConfigRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -375,30 +375,23 @@ func (h *APIHandler) handleConfigAccess(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
+		var entry, dial *AccessControl
+		var err error
 		if req.Entry != nil {
-			ac, err := NewAccessControl(*req.Entry)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(TokenResponse{
-					Success: false,
-					Error:   err.Error(),
-				})
-				return
-			}
-			h.server.relay.SetEntryAccessControl(ac)
+			entry, err = NewAccessControl(*req.Entry)
 		}
-		if req.Dial != nil {
-			ac, err := NewAccessControl(*req.Dial)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(TokenResponse{
-					Success: false,
-					Error:   err.Error(),
-				})
-				return
-			}
-			h.server.relay.SetDialAccessControl(ac)
+		if err == nil && req.Dial != nil {
+			dial, err = NewAccessControl(*req.Dial)
 		}
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(TokenResponse{
+				Success: false,
+				Error:   err.Error(),
+			})
+			return
+		}
+		h.server.relay.updateAccessControls(entry, dial, req.Entry != nil, req.Dial != nil)
 		json.NewEncoder(w).Encode(TokenResponse{Success: true})
 
 	default:

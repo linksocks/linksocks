@@ -17,6 +17,82 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDirectV2ReconnectsToRestartedProvider(t *testing.T) {
+	testDirectV2ProviderReplacement(t, false)
+}
+
+func TestDirectV2FailsOverToOnlineProvider(t *testing.T) {
+	testDirectV2ProviderReplacement(t, true)
+}
+
+func testDirectV2ProviderReplacement(t *testing.T, standby bool) {
+	t.Helper()
+	stunAddr, stunClose := startTestStunServer(t)
+	defer stunClose()
+	wsPort, err := getFreePort()
+	require.NoError(t, err)
+	server := linksocks.NewLinkSocksServer(linksocks.DefaultServerOption().
+		WithWSPort(wsPort).
+		WithLogger(zerolog.Nop()).
+		WithDirectEnable(true))
+	defer server.Close()
+	require.NoError(t, server.WaitReady(context.Background(), 5*time.Second))
+	reverse, err := server.AddReverseToken(nil)
+	require.NoError(t, err)
+	_, err = server.AddConnectorToken("CONNECTOR", reverse.Token)
+	require.NoError(t, err)
+
+	options := func(token string, sink *lockedLogSink) *ProxyTestClientOption {
+		return &ProxyTestClientOption{
+			WSPort: wsPort, Token: token, LogSink: sink, LogLevel: zerolog.DebugLevel,
+			ProtocolVersion: linksocks.ProtocolVersionV2, DirectMode: linksocks.DirectModeAuto,
+			DirectDiscovery: linksocks.DirectDiscoverySTUN, StunServers: []string{stunAddr},
+			ReconnectDelay: 100 * time.Millisecond,
+		}
+	}
+	firstLog, connectorLog, nextLog := &lockedLogSink{}, &lockedLogSink{}, &lockedLogSink{}
+	first := reverseClient(t, options(reverse.Token, firstLog))
+	defer first.Close()
+	connector := forwardClient(t, options("CONNECTOR", connectorLog))
+	defer connector.Close()
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("original provider: %s", firstLog.String())
+			t.Logf("connector: %s", connectorLog.String())
+			t.Logf("replacement: %s", nextLog.String())
+		}
+	})
+	require.Eventually(t, func() bool {
+		return first.Client.IsDirectQUICActive() && connector.Client.IsDirectQUICActive()
+	}, 15*time.Second, 50*time.Millisecond, "initial direct connection failed")
+	var replacement *ProxyTestClient
+	if standby {
+		replacement = reverseClient(t, options(reverse.Token, nextLog))
+		defer replacement.Close()
+		require.Eventually(t, func() bool {
+			return connector.Client.GetPartnersCount() == 2
+		}, 3*time.Second, 20*time.Millisecond, "standby provider was not reported")
+		require.True(t, first.Client.IsDirectQUICActive(), "adding a standby disrupted the original pair")
+	}
+	first.Close()
+	wantPartners := 0
+	if standby {
+		wantPartners = 1
+	}
+	require.Eventually(t, func() bool {
+		return connector.Client.GetPartnersCount() == wantPartners
+	}, 3*time.Second, 20*time.Millisecond, "provider departure was not reported")
+
+	if !standby {
+		replacement = reverseClient(t, options(reverse.Token, nextLog))
+		defer replacement.Close()
+	}
+	require.Eventually(t, func() bool {
+		return replacement.Client.IsDirectQUICActive() && connector.Client.IsDirectQUICActive()
+	}, 20*time.Second, 100*time.Millisecond, "direct connection did not recover after provider restart")
+	require.NoError(t, testWebConnection(globalHTTPServer, &ProxyConfig{Port: connector.SocksPort}))
+}
+
 // TestDirectV2ResumeKeepsConnectionAlive covers the lazy re-handshake: a
 // channel running on the V2 direct dataplane loses its QUIC transport, and the
 // entry side re-establishes the same channel through a fresh sealed session on

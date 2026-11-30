@@ -111,6 +111,11 @@ func prepareOptions(opt *options, command *cobra.Command, id string) error {
 	opt.id = id
 	opt.out = command.OutOrStdout()
 	opt.logger = newLogger(opt.out, opt.debug)
+	mode, err := ech.ParseMode(opt.ech)
+	if err != nil {
+		return err
+	}
+	opt.ech = mode
 	if opt.echConfigRaw != "" {
 		parsed, err := ech.ParseConfigList(opt.echConfigRaw)
 		if err != nil {

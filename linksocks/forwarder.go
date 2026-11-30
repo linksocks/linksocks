@@ -87,6 +87,7 @@ func (s *DynamicForwarder) ProcessReads(conn io.Reader) {
 	var currentBatchBuffer []byte
 	currentBatchBuffer = make([]byte, 0, s.bufferSize)
 	var batchTimer *time.Timer
+	var flushErr error
 	currentDelay := time.Duration(0)
 	maxDelay := s.maxBatchWaitTime
 	minDelay := s.minBatchWaitTime
@@ -107,9 +108,12 @@ func (s *DynamicForwarder) ProcessReads(conn io.Reader) {
 	flushSignalChannel := make(chan struct{}, 1) // Channel to signal timer expiry
 
 	// Function to flush the current batch and adjust delay
-	flushBatch := func(reason string) {
+	flushBatch := func(reason string) bool {
 		batchMu.Lock()
 		defer batchMu.Unlock()
+		if flushErr != nil {
+			return false
+		}
 		// Stop the timer if it's running
 		if batchTimer != nil {
 			batchTimer.Stop()
@@ -130,12 +134,14 @@ func (s *DynamicForwarder) ProcessReads(conn io.Reader) {
 			}
 			s.relay.logMessage(msg, "send", s.ws.Label())
 			if err := s.write(msg); err != nil {
+				flushErr = err
+				currentBatchBuffer = currentBatchBuffer[:0]
 				select {
 				case s.errChan <- err:
 				default:
 					s.log.Error().Err(err).Msg("Failed to send error to channel")
 				}
-				return
+				return false
 			}
 			s.log.Trace().Int("size", sentBytes).Dur("delay_used", currentDelay).Str("reason", reason).Msg("Flushed batch to WebSocket")
 			currentBatchBuffer = currentBatchBuffer[:0] // Reset buffer
@@ -185,20 +191,29 @@ func (s *DynamicForwarder) ProcessReads(conn io.Reader) {
 		// Reset counters for next interval
 		bytesSinceLastFlush = 0
 		timeOfLastFlush = time.Now()
+		return true
 	}
 
-	// Ensure final flush on exit
-	defer flushBatch("goroutine exit")
+	stopFlush := make(chan struct{})
+	flushDone := make(chan struct{})
+	defer func() {
+		close(stopFlush)
+		<-flushDone
+		flushBatch("goroutine exit")
+	}()
 
-	// Goroutine to handle timer expiry signal
 	go func() {
+		defer close(flushDone)
 		for {
 			select {
 			case <-flushSignalChannel:
-				// Timer expired, flush and adjust delay based on speed since last flush
-				flushBatch("timer expired")
+				if !flushBatch("timer expired") {
+					return
+				}
 			case <-s.ctx.Done():
-				return // Exit timer handler goroutine
+				return
+			case <-stopFlush:
+				return
 			}
 		}
 	}()
@@ -214,52 +229,53 @@ func (s *DynamicForwarder) ProcessReads(conn io.Reader) {
 		}
 
 		n, err := conn.Read(buffer)
-		if err != nil {
-			// Flush any pending batched data BEFORE signaling error, to preserve
-			// ordering of final response bytes relative to the upcoming disconnect.
-			// This avoids races that can make clients observe EOF before headers.
-			flushBatch("read error")
-
-			// Always propagate the read error (including io.EOF) so caller can decide how to signal
-			select {
-			case s.errChan <- err:
-			default:
-				s.log.Error().Err(err).Msg("Failed to send error to channel")
-			}
-			if err == io.EOF {
-				s.log.Trace().Str("channel_id", s.channelID.String()).Msg("Connection closed (EOF)")
-			}
-			return // Exit goroutine on any read error/EOF
+		if n > 0 {
+			s.relay.updateActivityTime(s.channelID)
 		}
-		if n == 0 {
-			continue // Nothing read, loop again
-		}
-
-		s.relay.updateActivityTime(s.channelID) // Update channel activity
 		batchMu.Lock()
-		bytesSinceLastFlush += int64(n) // Track bytes for speed calculation
-
-		// Append read data to batch buffer
+		if flushErr != nil {
+			batchMu.Unlock()
+			return
+		}
+		bytesSinceLastFlush += int64(n)
 		currentBatchBuffer = append(currentBatchBuffer, buffer[:n]...)
 		curLen := len(currentBatchBuffer)
 		curDelay := currentDelay
 		hasTimer := batchTimer != nil
 		batchMu.Unlock()
 
+		// Readers may return data and EOF together. Flush those bytes before
+		// reporting the terminal read error to the disconnect path.
+		if err != nil {
+			if flushBatch("read error") {
+				select {
+				case s.errChan <- err:
+				default:
+					s.log.Error().Err(err).Msg("Failed to send error to channel")
+				}
+			}
+			return
+		}
+		if n == 0 {
+			continue
+		}
+
 		// --- Flush Logic ---
 		if curLen >= s.bufferSize {
-			// Flush immediately if buffer is full
-			flushBatch("buffer full")
+			if !flushBatch("buffer full") {
+				return
+			}
 		} else if curDelay == 0 {
-			// Flush immediately if batching is not active (delay is zero)
-			flushBatch("immediate send")
+			if !flushBatch("immediate send") {
+				return
+			}
 		} else {
 			// Batching is active (delay > 0)
 			if !hasTimer {
 				// Start timer only if it's not already running
 				batchMu.Lock()
 				// Re-check condition under lock
-				if batchTimer == nil {
+				if batchTimer == nil && flushErr == nil {
 					d := currentDelay
 					batchTimer = time.AfterFunc(d, func() {
 						// Use channel to signal expiry
@@ -297,42 +313,36 @@ func (s *DynamicForwarder) processReadsImmediate(conn io.Reader, buffer []byte) 
 			// Continue to read
 		}
 
-		n, err := conn.Read(buffer)
-		if err != nil {
-			// Always propagate the read error (including io.EOF)
+		n, readErr := conn.Read(buffer)
+		if n > 0 {
+			s.relay.updateActivityTime(s.channelID)
+			data := make([]byte, n)
+			copy(data, buffer[:n])
+			msg := DataMessage{
+				Protocol:    s.protocol,
+				ChannelID:   s.channelID,
+				Data:        data,
+				Compression: s.relay.determineCompression(n),
+			}
+			s.relay.logMessage(msg, "send", s.ws.Label())
+			if err := s.write(msg); err != nil {
+				select {
+				case s.errChan <- err:
+				default:
+					s.log.Error().Err(err).Msg("Failed to send error to channel")
+				}
+				return
+			}
+			s.log.Trace().Int("size", n).Msg("Sent data to WebSocket (immediate mode)")
+		}
+		if readErr != nil {
 			select {
-			case s.errChan <- err:
+			case s.errChan <- readErr:
 			default:
-				s.log.Error().Err(err).Msg("Failed to send error to channel")
+				s.log.Error().Err(readErr).Msg("Failed to send error to channel")
 			}
 			return
 		}
-		if n == 0 {
-			continue
-		}
-
-		s.relay.updateActivityTime(s.channelID)
-
-		data := make([]byte, n)
-		copy(data, buffer[:n])
-
-		msg := DataMessage{
-			Protocol:    s.protocol,
-			ChannelID:   s.channelID,
-			Data:        data,
-			Compression: s.relay.determineCompression(n),
-		}
-
-		s.relay.logMessage(msg, "send", s.ws.Label())
-		if err := s.write(msg); err != nil {
-			select {
-			case s.errChan <- err:
-			default:
-				s.log.Error().Err(err).Msg("Failed to send error to channel")
-			}
-			return
-		}
-		s.log.Trace().Int("size", n).Msg("Sent data to WebSocket (immediate mode)")
 	}
 }
 

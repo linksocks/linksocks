@@ -3,6 +3,7 @@ package ech
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -292,13 +293,21 @@ func TestSystemDNSTriesOtherResolversWhenFirstHasNoECH(t *testing.T) {
 }
 
 func TestSystemDNSRetriesTruncatedAnswerOverTCP(t *testing.T) {
-	packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", packetConn.LocalAddr().String())
-	if err != nil {
+	var packetConn net.PacketConn
+	var listener net.Listener
+	var err error
+	for attempt := 0; attempt < 10; attempt++ {
+		packetConn, err = net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener, err = net.Listen("tcp", packetConn.LocalAddr().String())
+		if err == nil {
+			break
+		}
 		packetConn.Close()
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	udp := &dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
@@ -596,7 +605,7 @@ func TestECHHandshakeAgainstLocalServer(t *testing.T) {
 // *tls.ECHRejectionError so the caller can retry without ECH.
 func TestECHRejectionIsReported(t *testing.T) {
 	resetECHState(t)
-	configList, _, err := echtest.ConfigAndKey("ech.test")
+	configList, _, err := echtest.ConfigAndKey("example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +614,10 @@ func TestECHRejectionIsReported(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := Config(context.Background(), Request{Host: "127.0.0.1", Insecure: true, Mode: Auto, Pinned: configList, Logger: zerolog.Nop()})
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	cfg := Config(context.Background(), Request{Host: "127.0.0.1", Mode: Auto, Pinned: configList, Logger: zerolog.Nop()})
+	cfg.RootCAs = roots
 	conn, err := tls.Dial("tcp", server.Listener.Addr().String(), cfg)
 	if conn != nil {
 		conn.Close()
@@ -616,12 +628,46 @@ func TestECHRejectionIsReported(t *testing.T) {
 	}
 }
 
+func TestECHRejectionRejectsUntrustedProviderCertificate(t *testing.T) {
+	resetECHState(t)
+	configList, _, err := echtest.ConfigAndKey("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	cfg := Config(context.Background(), Request{Host: "127.0.0.1", Mode: Auto, Pinned: configList, Logger: zerolog.Nop()})
+	conn, err := tls.Dial("tcp", server.Listener.Addr().String(), cfg)
+	if conn != nil {
+		conn.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "certificate signed by unknown authority") {
+		t.Fatalf("handshake error = %v, want an untrusted ECH provider certificate error", err)
+	}
+	var rejection *tls.ECHRejectionError
+	if errors.As(err, &rejection) {
+		t.Fatalf("untrusted provider certificate was accepted as an ECH rejection: %v", err)
+	}
+}
+
 func TestHandshakeFailedMatchesECHErrors(t *testing.T) {
 	if !HandshakeFailed(echoErr("tls: malformed ECHConfigList")) {
 		t.Fatal("HandshakeFailed missed an ECH error")
 	}
 	if HandshakeFailed(echoErr("dial tcp: connection refused")) {
 		t.Fatal("HandshakeFailed matched an unrelated error")
+	}
+	for _, message := range []string{
+		"tls: server did not echo the legacy session ID",
+		"tls: failed to verify certificate: x509: certificate is valid for other.example, not cloudflare-ech.com",
+		"Get https://relay.tech/info: context deadline exceeded",
+	} {
+		if HandshakeFailed(echoErr(message)) {
+			t.Fatalf("HandshakeFailed matched unrelated error %q", message)
+		}
 	}
 	if HandshakeFailed(nil) {
 		t.Fatal("HandshakeFailed(nil) = true")

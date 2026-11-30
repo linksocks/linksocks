@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,8 +45,8 @@ func (p *PortSpec) UnmarshalJSON(data []byte) error {
 		p.Start, p.End = single, single
 		return nil
 	}
-	var pair [2]int
-	if err := json.Unmarshal(data, &pair); err != nil {
+	var pair []int
+	if err := json.Unmarshal(data, &pair); err != nil || len(pair) != 2 {
 		return fmt.Errorf("invalid port spec: %s", data)
 	}
 	if pair[0] < 1 || pair[1] > 65535 || pair[1] < pair[0] {
@@ -90,8 +91,8 @@ type AccessControl struct {
 // NewAccessControl parses independent allow entries. Each entry pairs address
 // ranges with port ranges: a destination must match both within the same entry.
 func NewAccessControl(rules []AccessRule) (*AccessControl, error) {
-	ac := &AccessControl{raw: rules}
-	for _, rule := range rules {
+	ac := &AccessControl{raw: cloneAccessRules(rules)}
+	for _, rule := range ac.raw {
 		pr := &parsedRule{}
 		for _, spec := range rule.Addrs {
 			r, err := parseAddrSpec(spec)
@@ -117,8 +118,15 @@ func (a *AccessControl) RawRules() []AccessRule {
 	if a == nil || len(a.raw) == 0 {
 		return nil
 	}
-	out := make([]AccessRule, len(a.raw))
-	copy(out, a.raw)
+	return cloneAccessRules(a.raw)
+}
+
+func cloneAccessRules(rules []AccessRule) []AccessRule {
+	out := slices.Clone(rules)
+	for i := range out {
+		out[i].Addrs = slices.Clone(out[i].Addrs)
+		out[i].Ports = slices.Clone(out[i].Ports)
+	}
 	return out
 }
 
@@ -139,19 +147,21 @@ func parseAddrSpec(spec string) (ipRange, error) {
 	}
 	if lo, hi, ok := strings.Cut(spec, "-"); ok {
 		startIP := net.ParseIP(strings.TrimSpace(lo))
-		if endIP := net.ParseIP(strings.TrimSpace(hi)); endIP != nil && startIP != nil {
-			return ipRange{start: startIP.To16(), end: endIP.To16()}, nil
+		endIP := net.ParseIP(strings.TrimSpace(hi))
+		if startIP == nil {
+			return ipRange{}, fmt.Errorf("invalid address range %q", spec)
 		}
-		if startIP != nil && startIP.To4() != nil {
+		if endIP == nil && startIP.To4() != nil {
 			last, err := strconv.Atoi(strings.TrimSpace(hi))
-			if err != nil || last < 0 || last > 255 {
-				return ipRange{}, fmt.Errorf("invalid address range %q", spec)
+			if err == nil && last >= 0 && last <= 255 {
+				base := startIP.To4()
+				endIP = net.IPv4(base[0], base[1], base[2], byte(last))
 			}
-			base := startIP.To4()
-			end := net.IPv4(base[0], base[1], base[2], byte(last))
-			return ipRange{start: startIP.To16(), end: end.To16()}, nil
 		}
-		return ipRange{}, fmt.Errorf("invalid address range %q", spec)
+		if endIP == nil || bytes.Compare(startIP.To16(), endIP.To16()) > 0 {
+			return ipRange{}, fmt.Errorf("invalid address range %q", spec)
+		}
+		return ipRange{start: startIP.To16(), end: endIP.To16()}, nil
 	}
 	ip := net.ParseIP(spec)
 	if ip == nil {

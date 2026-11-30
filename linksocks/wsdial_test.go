@@ -3,6 +3,8 @@ package linksocks
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -78,6 +80,25 @@ func TestWebSocketDialReportsRedirectLoop(t *testing.T) {
 	}
 }
 
+func TestWebSocketDialRejectsSecureDowngrade(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		http.Redirect(response, request, "ws://127.0.0.1:1/socket", http.StatusFound)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := dialRelayWebSocket(ctx, "wss://"+strings.TrimPrefix(server.URL, "https://")+"/socket", relayDialOptions{
+		Insecure:   true,
+		ECHMode:    ECHOff,
+		NoEnvProxy: true,
+		Logger:     zerolog.Nop(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "insecure WebSocket redirect") {
+		t.Fatalf("dial error = %v, want secure redirect downgrade rejection", err)
+	}
+}
+
 // A relay without ECH support rejects the offer; the dial must fall back to a
 // plain ClientHello so a privacy feature never costs connectivity.
 func TestWebSocketDialFallsBackWhenECHIsRejected(t *testing.T) {
@@ -93,17 +114,20 @@ func TestWebSocketDialFallsBackWhenECHIsRejected(t *testing.T) {
 	}))
 	defer server.Close()
 
-	configList, _, err := echtest.ConfigAndKey("ech.test")
+	configList, _, err := echtest.ConfigAndKey("example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, err := dialRelayWebSocket(ctx, "wss://"+strings.TrimPrefix(server.URL, "https://")+"/socket", relayDialOptions{
-		Insecure:    true,
 		ECHMode:     ECHAuto,
 		echOverride: configList,
+		RootCAs:     roots,
+		NoEnvProxy:  true,
 		Logger:      zerolog.Nop(),
 	})
 	if err != nil {
@@ -114,6 +138,72 @@ func TestWebSocketDialFallsBackWhenECHIsRejected(t *testing.T) {
 	case ok := <-upgraded:
 		if !ok {
 			t.Fatal("server never saw a successful WebSocket upgrade")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the upgrade")
+	}
+}
+
+func TestWebSocketDialBoundsECHRetryConfigs(t *testing.T) {
+	var keyCalls atomic.Int32
+	var connections atomic.Int32
+	upgraded := make(chan bool, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(response, request, nil)
+		if err != nil {
+			upgraded <- false
+			return
+		}
+		defer conn.Close()
+		upgraded <- true
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.TLS = &tls.Config{
+		GetEncryptedClientHelloKeys: func(*tls.ClientHelloInfo) ([]tls.EncryptedClientHelloKey, error) {
+			keyCalls.Add(1)
+			_, key, err := echtest.ConfigAndKey("example.com")
+			key.SendAsRetry = true
+			return []tls.EncryptedClientHelloKey{key}, err
+		},
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	configList, _, err := echtest.ConfigAndKey("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := dialRelayWebSocket(ctx, "wss://"+strings.TrimPrefix(server.URL, "https://")+"/socket", relayDialOptions{
+		ECHMode:     ECHAuto,
+		echOverride: configList,
+		RootCAs:     roots,
+		NoEnvProxy:  true,
+		Logger:      zerolog.Nop(),
+	})
+	if err != nil {
+		t.Fatalf("dial failed after bounded ECH retries: %v", err)
+	}
+	defer conn.Close()
+
+	if calls := keyCalls.Load(); calls < 2 {
+		t.Fatalf("ECH retry config was not exercised; key callback calls = %d", calls)
+	}
+	if got := connections.Load(); got != 3 {
+		t.Fatalf("TLS connections = %d, want two ECH attempts and one plain fallback", got)
+	}
+	select {
+	case ok := <-upgraded:
+		if !ok {
+			t.Fatal("server never saw a successful plain WebSocket upgrade")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the upgrade")

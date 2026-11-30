@@ -1,6 +1,7 @@
 package zone
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -37,13 +38,21 @@ func newFrameQueue(limit int) *frameQueue {
 	return q
 }
 
-func (q *frameQueue) push(payload []byte) bool {
+func (q *frameQueue) push(ctx context.Context, payload []byte) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for q.bytes >= q.limit && !q.closed {
-		q.cond.Wait()
+	if q.bytes >= q.limit && !q.closed && ctx.Err() == nil {
+		stop := context.AfterFunc(ctx, func() {
+			q.mu.Lock()
+			q.cond.Broadcast()
+			q.mu.Unlock()
+		})
+		defer stop()
+		for q.bytes >= q.limit && !q.closed && ctx.Err() == nil {
+			q.cond.Wait()
+		}
 	}
-	if q.closed {
+	if q.closed || ctx.Err() != nil {
 		return false
 	}
 	q.chunks = append(q.chunks, payload)
@@ -83,11 +92,12 @@ type zoneStream struct {
 	ready    chan uint16
 	finished chan struct{}
 
-	mu           sync.Mutex
-	local        net.Conn
-	localClosed  bool
-	remoteClosed bool
-	done         bool
+	mu            sync.Mutex
+	local         net.Conn
+	localClosed   bool
+	remoteClosed  bool
+	remoteDrained bool
+	done          bool
 }
 
 type streamTable struct {
@@ -202,24 +212,37 @@ func (s *zoneStream) wait() {
 }
 
 // attach binds the local TCP side and starts both directions.
-func (s *zoneStream) attach(local net.Conn) {
+func (s *zoneStream) attach(local net.Conn) bool {
 	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		local.Close()
+		return false
+	}
 	s.local = local
 	s.mu.Unlock()
 	go s.writeLoop()
 	go s.readLoop()
+	return true
 }
 
 // enqueue queues payload for the local connection. It blocks while the
 // per-stream write queue is full, which is the intended backpressure path.
 func (s *zoneStream) enqueue(payload []byte) {
-	s.queue.push(payload)
+	s.queue.push(s.conn.ctx, payload)
 }
 
 func (s *zoneStream) writeLoop() {
 	for {
 		chunk, ok := s.queue.pop()
 		if !ok {
+			s.finishRemoteWrite()
+			return
+		}
+		s.mu.Lock()
+		done := s.done
+		s.mu.Unlock()
+		if done {
 			return
 		}
 		if _, err := s.local.Write(chunk); err != nil {
@@ -249,18 +272,19 @@ func (s *zoneStream) readLoop() {
 			}
 		}
 		if err != nil {
-			s.mu.Lock()
-			s.localClosed = true
-			closed := s.remoteClosed
-			s.mu.Unlock()
-			if err == io.EOF {
-				_ = s.conn.sendPlain(closeMessage(s.id))
-			} else {
-				_ = s.conn.sendPlain(resetMessage(s.id, 1))
+			if err != io.EOF {
+				s.fail()
+				return
+			}
+			if err := s.conn.sendPlain(closeMessage(s.id)); err != nil {
 				s.abort()
 				return
 			}
-			if closed {
+			s.mu.Lock()
+			s.localClosed = true
+			drained := s.remoteDrained
+			s.mu.Unlock()
+			if drained {
 				s.abort()
 			}
 			return
@@ -268,8 +292,8 @@ func (s *zoneStream) readLoop() {
 	}
 }
 
-// remoteClose handles a peer CLOSE: the remote write direction ended, so the
-// local connection is half-closed and the queued data still drains.
+// remoteClose stops accepting frames. The write loop drains queued data before
+// sending EOF to the local TCP connection.
 func (s *zoneStream) remoteClose() {
 	s.mu.Lock()
 	if s.done || s.remoteClosed {
@@ -277,15 +301,28 @@ func (s *zoneStream) remoteClose() {
 		return
 	}
 	s.remoteClosed = true
-	local := s.local
-	closed := s.localClosed
 	s.mu.Unlock()
 	s.queue.close()
-	if local != nil {
-		if half, ok := local.(interface{ CloseWrite() error }); ok {
-			_ = half.CloseWrite()
+}
+
+func (s *zoneStream) finishRemoteWrite() {
+	s.mu.Lock()
+	if s.done || !s.remoteClosed || s.remoteDrained {
+		s.mu.Unlock()
+		return
+	}
+	local := s.local
+	s.mu.Unlock()
+	if half, ok := local.(interface{ CloseWrite() error }); ok {
+		if err := half.CloseWrite(); err != nil {
+			s.fail()
+			return
 		}
 	}
+	s.mu.Lock()
+	s.remoteDrained = true
+	closed := s.localClosed
+	s.mu.Unlock()
 	if closed {
 		s.abort()
 	}
@@ -293,6 +330,12 @@ func (s *zoneStream) remoteClose() {
 
 // fail aborts the stream and tells the peer about the local failure.
 func (s *zoneStream) fail() {
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+	if done {
+		return
+	}
 	_ = s.conn.sendPlain(resetMessage(s.id, 1))
 	s.abort()
 }
@@ -302,8 +345,9 @@ type udpSink interface {
 }
 
 type udpClientKey struct {
-	peer netip.Addr
-	port uint16
+	peer      netip.Addr
+	port      uint16
+	localPort uint16
 }
 
 type udpClient struct {
@@ -334,6 +378,11 @@ func (c *connection) forwardDatagram(sink udpSink, client *net.UDPAddr, dst neti
 		return
 	}
 	sourcePort := uint16(client.Port)
+	key := udpClientKey{peer: dst, port: port, localPort: sourcePort}
+	entry := &udpClient{client: client, sink: sink, lastSeen: time.Now()}
+	c.udpMu.Lock()
+	c.udpClients[key] = entry
+	c.udpMu.Unlock()
 	err := c.send(func() ([][]byte, error) {
 		message, err := c.cipher.sealDatagram(dst, sourcePort, port, payload)
 		if err != nil {
@@ -342,11 +391,12 @@ func (c *connection) forwardDatagram(sink udpSink, client *net.UDPAddr, dst neti
 		return [][]byte{message}, nil
 	})
 	if err != nil {
-		return
+		c.udpMu.Lock()
+		if c.udpClients[key] == entry {
+			delete(c.udpClients, key)
+		}
+		c.udpMu.Unlock()
 	}
-	c.udpMu.Lock()
-	c.udpClients[udpClientKey{peer: dst, port: port}] = &udpClient{client: client, sink: sink, lastSeen: time.Now()}
-	c.udpMu.Unlock()
 }
 
 // deliverDatagram routes one decrypted datagram either to the SOCKS client
@@ -357,7 +407,7 @@ func (c *connection) deliverDatagram(d datagram) {
 	}
 	now := time.Now()
 	c.udpMu.Lock()
-	if entry := c.udpClients[udpClientKey{peer: d.src, port: d.srcPort}]; entry != nil {
+	if entry := c.udpClients[udpClientKey{peer: d.src, port: d.srcPort, localPort: d.dstPort}]; entry != nil {
 		entry.lastSeen = now
 		client, sink := entry.client, entry.sink
 		c.udpMu.Unlock()

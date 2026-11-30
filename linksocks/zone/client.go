@@ -3,6 +3,8 @@ package zone
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -37,6 +39,7 @@ type options struct {
 	ech          string
 	echConfigRaw string
 	echConfig    []byte
+	rootCAs      *x509.CertPool
 	debug        int
 	logger       zerolog.Logger
 	out          io.Writer
@@ -87,6 +90,85 @@ func baseURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+type coordinatorTransport struct {
+	base       *http.Transport
+	opt        options
+	mu         sync.Mutex
+	transports []*http.Transport
+}
+
+func (t *coordinatorTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Scheme != "https" {
+		return t.base.RoundTrip(request)
+	}
+
+	mode := t.opt.ech
+	if mode == "" {
+		mode = ech.Auto
+	}
+	pinned := t.opt.echConfig
+	configRetried := false
+	plainRetried := false
+
+	for {
+		transport := t.base.Clone()
+		transport.TLSClientConfig = ech.Config(request.Context(), ech.Request{
+			Host:   request.URL.Hostname(),
+			Mode:   mode,
+			Pinned: pinned,
+			Logger: t.opt.logger,
+		})
+		if t.opt.rootCAs != nil {
+			transport.TLSClientConfig.RootCAs = t.opt.rootCAs
+		}
+		t.mu.Lock()
+		t.transports = append(t.transports, transport)
+		t.mu.Unlock()
+
+		response, err := transport.RoundTrip(request)
+		if err == nil {
+			return response, nil
+		}
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+
+		if ech.Offered(transport.TLSClientConfig) {
+			var rejection *tls.ECHRejectionError
+			if errors.As(err, &rejection) {
+				if !configRetried && len(rejection.RetryConfigList) > 0 {
+					configRetried = true
+					pinned = rejection.RetryConfigList
+					continue
+				}
+				if !plainRetried {
+					plainRetried = true
+					mode = ech.Off
+					pinned = nil
+					continue
+				}
+			} else if !plainRetried && ech.HandshakeFailed(err) {
+				plainRetried = true
+				mode = ech.Off
+				pinned = nil
+				continue
+			}
+		}
+		return nil, err
+	}
+}
+
+func (t *coordinatorTransport) CloseIdleConnections() {
+	t.base.CloseIdleConnections()
+	t.mu.Lock()
+	transports := append([]*http.Transport(nil), t.transports...)
+	t.transports = nil
+	t.mu.Unlock()
+	for _, transport := range transports {
+		transport.CloseIdleConnections()
+	}
+}
+
 func fetchJSON(ctx context.Context, opt options, path string, target any) (*url.URL, error) {
 	u, err := baseURL(opt.url)
 	if err != nil {
@@ -97,12 +179,25 @@ func fetchJSON(ctx context.Context, opt options, path string, target any) (*url.
 	if err != nil {
 		return nil, err
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
 	if opt.noProxy {
-		transport.Proxy = nil
+		baseTransport.Proxy = nil
 	}
+	transport := &coordinatorTransport{base: baseTransport, opt: opt}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 15 * time.Second}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   15 * time.Second,
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && request.URL.Scheme != "https" {
+				return errors.New("refusing insecure coordinator redirect")
+			}
+			return nil
+		},
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
@@ -155,12 +250,12 @@ func connect(ctx context.Context, opt options, identity ed25519.PrivateKey, acti
 			Pinned: opt.echConfig,
 			Logger: opt.logger,
 		})
-	}
-	ws, response, err := dialer.DialContext(ctx, u.String(), nil)
-	if err != nil {
-		if response != nil {
-			response.Body.Close()
+		if opt.rootCAs != nil {
+			dialer.TLSClientConfig.RootCAs = opt.rootCAs
 		}
+	}
+	ws, err := dialZoneWebSocket(ctx, &dialer, u.String())
+	if err != nil {
 		return nil, err
 	}
 	ws.SetReadLimit(128 << 10)
@@ -216,6 +311,52 @@ func connect(ctx context.Context, opt options, identity ed25519.PrivateKey, acti
 	conn.log.Debug().Str("url", u.String()).Msg("Coordinator link established")
 	_ = ws.SetReadDeadline(time.Time{})
 	return conn, nil
+}
+
+func dialZoneWebSocket(ctx context.Context, dialer *websocket.Dialer, rawURL string) (*websocket.Conn, error) {
+	configRetried := false
+	plainRetried := false
+
+	for {
+		conn, response, err := dialer.DialContext(ctx, rawURL, nil)
+		if err == nil {
+			return conn, nil
+		}
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+		tlsConfig := dialer.TLSClientConfig
+		if tlsConfig == nil || len(tlsConfig.EncryptedClientHelloConfigList) == 0 {
+			return nil, err
+		}
+
+		var rejection *tls.ECHRejectionError
+		if errors.As(err, &rejection) {
+			if !configRetried && len(rejection.RetryConfigList) > 0 {
+				configRetried = true
+				retryConfig := tlsConfig.Clone()
+				retryConfig.EncryptedClientHelloConfigList = rejection.RetryConfigList
+				dialer.TLSClientConfig = retryConfig
+				continue
+			}
+			if !plainRetried {
+				plainRetried = true
+				plainConfig := tlsConfig.Clone()
+				plainConfig.EncryptedClientHelloConfigList = nil
+				plainConfig.MinVersion = 0
+				dialer.TLSClientConfig = plainConfig
+				continue
+			}
+		} else if !plainRetried && ech.HandshakeFailed(err) {
+			plainRetried = true
+			plainConfig := tlsConfig.Clone()
+			plainConfig.EncryptedClientHelloConfigList = nil
+			plainConfig.MinVersion = 0
+			dialer.TLSClientConfig = plainConfig
+			continue
+		}
+		return nil, err
+	}
 }
 
 func (c *connection) writeJSON(message any) error {
@@ -296,6 +437,9 @@ func run(ctx context.Context, opt options) error {
 }
 
 func (c *connection) serve(ctx context.Context, opt options) error {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.ctx = child
 	var tap l2Device
 	if opt.vlan {
 		device, err := openTAP(ctx, opt.iface, c.cipher.prefix, c.cipher.self, c.cipher.mac)
@@ -313,7 +457,7 @@ func (c *connection) serve(ctx context.Context, opt options) error {
 	// one machine without fighting over the default port.
 	if opt.socksPort != 0 && (!opt.vlan || opt.socksPortSet) {
 		var err error
-		server, err = newSocksServer(ctx, c, opt.socksPort)
+		server, err = newSocksServer(child, c, opt.socksPort)
 		if err != nil {
 			if tap != nil {
 				tap.Close()
@@ -344,14 +488,12 @@ func (c *connection) serve(ctx context.Context, opt options) error {
 		opt.logger.Info().Str("addr", server.addr()).Msg("SOCKS5 proxy listening")
 	}
 
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	c.ctx = child
 	readDone := make(chan struct{})
 	deviceError := make(chan error, 1)
 	if tap != nil {
 		go func() {
 			defer close(readDone)
+			defer cancel()
 			buffer := make([]byte, maxFrameSize)
 			for {
 				n, err := tap.ReadFrame(buffer)
@@ -376,6 +518,7 @@ func (c *connection) serve(ctx context.Context, opt options) error {
 	keepaliveDone := make(chan struct{})
 	go func() {
 		defer close(keepaliveDone)
+		defer cancel()
 		ticker := time.NewTicker(25 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -627,6 +770,7 @@ func (c *connection) handleOpen(id uint32, fields []byte) {
 	}
 	c.log.Debug().Str("peer", src.String()).Str("port", strconv.Itoa(int(port))).Uint32("stream", stream.id).Msg("Inbound stream accepted")
 	if err := c.sendPlain(acceptMessage(id)); err != nil {
+		conn.Close()
 		stream.abort()
 		return
 	}
@@ -651,6 +795,12 @@ func (c *connection) openStream(ctx context.Context, dst netip.Addr, port uint16
 	select {
 	case code := <-stream.ready:
 		if code == 0 {
+			stream.mu.Lock()
+			closed := stream.done
+			stream.mu.Unlock()
+			if closed {
+				return nil, errRefused
+			}
 			c.log.Debug().Str("peer", peer.addr().String()).Str("port", strconv.Itoa(int(port))).Uint32("stream", stream.id).Msg("Outbound stream opened")
 			return stream, nil
 		}
@@ -663,6 +813,8 @@ func (c *connection) openStream(ctx context.Context, dst netip.Addr, port uint16
 		default:
 			return nil, errUnreachable
 		}
+	case <-stream.finished:
+		return nil, errRefused
 	case <-time.After(streamOpenTimeout):
 		c.streams.discard(stream)
 		_ = c.sendPlain(resetMessage(stream.id, 1))
@@ -672,19 +824,18 @@ func (c *connection) openStream(ctx context.Context, dst netip.Addr, port uint16
 		_ = c.sendPlain(resetMessage(stream.id, 1))
 		return nil, ctx.Err()
 	case <-c.done:
+		c.streams.discard(stream)
 		return nil, errors.New("zone connection closed")
 	}
 }
 
-// connect implements socksBackend: the SOCKS connection becomes the local
-// side of a zone stream to the member.
-func (c *connection) connect(ctx context.Context, dst netip.Addr, port uint16, client net.Conn) (func(), error) {
+// connect opens the stream before the SOCKS server replies to its client.
+func (c *connection) connect(ctx context.Context, dst netip.Addr, port uint16) (socksStream, error) {
 	stream, err := c.openStream(ctx, dst, port)
 	if err != nil {
 		return nil, err
 	}
-	stream.attach(client)
-	return stream.wait, nil
+	return stream, nil
 }
 
 func (c *connection) resolveMember(name string) (netip.Addr, bool) {

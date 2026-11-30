@@ -34,6 +34,30 @@ func (w *migrationTestWriter) snapshot() []BaseMessage {
 	return append([]BaseMessage(nil), w.messages...)
 }
 
+func TestLogicalChannelReplayOwnsPayload(t *testing.T) {
+	id := uuid.New()
+	relay := &migrationTestWriter{}
+	direct := &migrationTestWriter{}
+	channel := newLogicalChannel(id, "udp", direct, relay, channelPathDirect)
+	channel.enableMigration(true)
+	payload := []byte("first")
+	if err := channel.WriteMessage(DataMessage{Protocol: "udp", ChannelID: id, Data: payload}); err != nil {
+		t.Fatal(err)
+	}
+	copy(payload, []byte("later"))
+	if err := channel.switchToFallback("test"); err != nil {
+		t.Fatal(err)
+	}
+	messages := relay.snapshot()
+	if len(messages) != 2 {
+		t.Fatalf("unexpected messages: %v", messages)
+	}
+	replayed, ok := messages[1].(DataMessage)
+	if !ok || string(replayed.Data) != "first" {
+		t.Fatalf("replayed payload = %q, want first", replayed.Data)
+	}
+}
+
 func TestLogicalChannelSwitchAndReplay(t *testing.T) {
 	id := uuid.New()
 	relay := &migrationTestWriter{}
@@ -63,6 +87,52 @@ func TestLogicalChannelSwitchAndReplay(t *testing.T) {
 	replayed, ok := messages[1].(DataMessage)
 	if !ok || replayed.Sequence != 1 {
 		t.Fatalf("replayed message = %#v, want sequence 1", messages[1])
+	}
+}
+
+type replayCloseWriter struct {
+	onData func()
+}
+
+func (w *replayCloseWriter) Label() string { return "close-during-replay" }
+
+func (w *replayCloseWriter) WriteMessage(msg BaseMessage) error {
+	if _, ok := msg.(DataMessage); ok {
+		w.onData()
+	}
+	return nil
+}
+
+func TestLogicalChannelRecoveryHandlesCloseDuringReplay(t *testing.T) {
+	for _, sealed := range []bool{false, true} {
+		name := "legacy"
+		if sealed {
+			name = "sealed"
+		}
+		t.Run(name, func(t *testing.T) {
+			id := uuid.New()
+			direct := &migrationTestWriter{}
+			replacement := &replayCloseWriter{}
+			channel := newLogicalChannel(id, "tcp", direct, replacement, channelPathDirect)
+			channel.enableMigration(true)
+			replacement.onData = channel.Close
+			if err := channel.WriteMessage(DataMessage{Protocol: "tcp", Data: []byte("pending")}); err != nil {
+				t.Fatal(err)
+			}
+			if sealed {
+				channel.setResumeFn(func() error {
+					return channel.Switch(replacement, channelPathRelay)
+				})
+				if err := channel.Switch(&sealedFailWriter{err: errors.New("transport unavailable")}, channelPathDirect); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				direct.err = errors.New("transport unavailable")
+			}
+			if err := channel.WriteMessage(DisconnectMessage{ChannelID: id}); err == nil {
+				t.Fatal("write succeeded after the channel closed during recovery")
+			}
+		})
 	}
 }
 
