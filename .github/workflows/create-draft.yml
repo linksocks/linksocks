@@ -28,25 +28,27 @@ jobs:
 
       - name: Generate changelog
         id: changelog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Get the previous tag
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD~1 2>/dev/null || echo "")
-          
-          if [ -n "$PREV_TAG" ]; then
-            echo "Getting changes since $PREV_TAG"
-            CHANGELOG=$(git log --pretty=format:"- %s (%h)" $PREV_TAG..HEAD)
+          PREV_RELEASE_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .prerelease == false)] | .[0].tag_name // ""')
+
+          if [ -n "$PREV_RELEASE_TAG" ] && git rev-parse --verify "refs/tags/$PREV_RELEASE_TAG^{commit}" >/dev/null 2>&1; then
+            echo "Getting changes since latest published release $PREV_RELEASE_TAG"
+            CHANGELOG=$(git log --pretty=format:"- %s (%h)" "$PREV_RELEASE_TAG"..HEAD)
           else
-            echo "Getting all commits"
+            echo "No previous published release found; getting all commits"
             CHANGELOG=$(git log --pretty=format:"- %s (%h)")
           fi
-          
+
           # Save changelog to file
           cat << EOF > changelog.md
           ## What's Changed
-          
+
           $CHANGELOG
           EOF
-          
+
           # Output for use in release
           {
             echo 'CHANGELOG<<EOF'
