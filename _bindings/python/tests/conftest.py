@@ -125,7 +125,7 @@ def local_udp_echo_server_v6():
 
 @pytest.fixture(scope="session", name="udp_server_domain")
 def local_udp_echo_server_domain():
-    """Create a local udp echo server accessible via localhost domain"""
+    """Create a local UDP echo server reachable through either localhost address family"""
     udp_port = get_free_port()
 
     async def echo_server():
@@ -136,18 +136,32 @@ def local_udp_echo_server_domain():
             def datagram_received(self, data, addr):
                 self.transport.sendto(data, addr)
 
-        return await asyncio.get_event_loop().create_datagram_endpoint(
-            AsyncUDPServer, local_addr=("127.0.0.1", udp_port)
+        loop = asyncio.get_event_loop()
+        transports = []
+        transport, _ = await loop.create_datagram_endpoint(
+            AsyncUDPServer,
+            local_addr=("127.0.0.1", udp_port),
+            family=socket.AF_INET,
         )
+        transports.append(transport)
+        if has_ipv6_support():
+            transport_v6, _ = await loop.create_datagram_endpoint(
+                AsyncUDPServer,
+                local_addr=("::1", udp_port),
+                family=socket.AF_INET6,
+            )
+            transports.append(transport_v6)
+        return transports
 
     def run_server():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        transport, _ = loop.run_until_complete(echo_server())
+        transports = loop.run_until_complete(echo_server())
         try:
             loop.run_forever()
         finally:
-            transport.close()
+            for transport in transports:
+                transport.close()
             loop.close()
 
     server_thread = threading.Thread(target=run_server)
