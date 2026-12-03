@@ -185,7 +185,7 @@ func TestSealedSessionAppliesDataAck(t *testing.T) {
 	}
 	channel.mu.Unlock()
 
-	sess := &secureSession{hub: hub, initiator: true}
+	sess := &secureSession{hub: hub, initiator: true, channelID: chID}
 
 	// An acknowledgement for another sequence or another channel must leave
 	// the pending entry alone.

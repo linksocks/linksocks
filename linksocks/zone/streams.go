@@ -41,14 +41,17 @@ func newFrameQueue(limit int) *frameQueue {
 func (q *frameQueue) push(ctx context.Context, payload []byte) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.bytes >= q.limit && !q.closed && ctx.Err() == nil {
+	if len(payload) > q.limit {
+		return false
+	}
+	if q.bytes > q.limit-len(payload) && !q.closed && ctx.Err() == nil {
 		stop := context.AfterFunc(ctx, func() {
 			q.mu.Lock()
 			q.cond.Broadcast()
 			q.mu.Unlock()
 		})
 		defer stop()
-		for q.bytes >= q.limit && !q.closed && ctx.Err() == nil {
+		for q.bytes > q.limit-len(payload) && !q.closed && ctx.Err() == nil {
 			q.cond.Wait()
 		}
 	}

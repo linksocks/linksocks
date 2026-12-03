@@ -82,10 +82,11 @@ type webConn struct {
 }
 
 type webPendingRequest struct {
-	req    WebRequestMessage
-	body   bytes.Buffer
-	ctx    context.Context
-	cancel context.CancelFunc
+	req     WebRequestMessage
+	body    bytes.Buffer
+	started bool
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 type webSocketChannel struct {
@@ -186,7 +187,7 @@ func RunWeb(ctx context.Context, opt WebOption) error {
 func runWebOnce(ctx context.Context, opt WebOption, state *webState, token *string) error {
 	wsURL, err := buildWebSocketURL(opt.URL, *token)
 	if err != nil {
-		return err
+		return &nonRetriableError{msg: err.Error()}
 	}
 
 	ws, err := dialRelayWebSocket(ctx, wsURL, relayDialOptions{
@@ -199,6 +200,8 @@ func runWebOnce(ctx context.Context, opt WebOption, state *webState, token *stri
 		return fmt.Errorf("websocket handshake failed: %w", err)
 	}
 	defer ws.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = ws.Close() })
+	defer stopClose()
 
 	c := &webConn{
 		opt:        opt,
@@ -211,7 +214,9 @@ func runWebOnce(ctx context.Context, opt WebOption, state *webState, token *stri
 		webSockets: make(map[uuid.UUID]*webSocketChannel),
 		sem:        make(chan struct{}, webConcurrentLimit),
 	}
+	defer c.client.CloseIdleConnections()
 	defer c.closeWebSockets()
+	defer c.cancelAllPending()
 
 	ws.SetReadDeadline(time.Now().Add(webRegisterTimeout))
 	actualToken, err := c.readAuthResponse()
@@ -251,19 +256,6 @@ func runWebOnce(ctx context.Context, opt WebOption, state *webState, token *stri
 	defer cancel()
 
 	go c.pingLoop(runCtx)
-
-	// Closing the socket unblocks ReadMessage when the caller stops the
-	// provider: the loop itself never observes the context, and a relay that
-	// keeps sending would otherwise keep refreshing the read deadline forever.
-	stopped := make(chan struct{})
-	defer close(stopped)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = ws.Close()
-		case <-stopped:
-		}
-	}()
 
 	for {
 		_, data, err := ws.ReadMessage()
@@ -537,19 +529,23 @@ func (c *webConn) pingLoop(ctx context.Context) {
 }
 
 func (c *webConn) handleWebRequest(msg WebRequestMessage) {
-	if !msg.HasBody {
-		go c.serveWebRequest(context.Background(), msg, nil)
+	c.pendingMu.Lock()
+	if _, exists := c.pending[msg.ChannelID]; exists {
+		c.pendingMu.Unlock()
 		return
 	}
-	c.pendingMu.Lock()
 	if len(c.pending) >= webConcurrentLimit {
 		c.pendingMu.Unlock()
 		c.writeError(msg.ChannelID, http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c.pending[msg.ChannelID] = &webPendingRequest{req: msg, ctx: ctx, cancel: cancel}
+	pending := &webPendingRequest{req: msg, ctx: ctx, cancel: cancel, started: !msg.HasBody}
+	c.pending[msg.ChannelID] = pending
 	c.pendingMu.Unlock()
+	if pending.started {
+		go c.runPendingRequest(pending, nil)
+	}
 }
 
 func (c *webConn) startWebSocket(request WebRequestMessage) {
@@ -721,7 +717,7 @@ func (c *webConn) closeWebSockets() {
 func (c *webConn) handleWebRequestBody(msg WebDataMessage) {
 	c.pendingMu.Lock()
 	pending := c.pending[msg.ChannelID]
-	if pending == nil {
+	if pending == nil || pending.started {
 		c.pendingMu.Unlock()
 		return
 	}
@@ -736,14 +732,15 @@ func (c *webConn) handleWebRequestBody(msg WebDataMessage) {
 		_, _ = pending.body.Write(msg.Data)
 	}
 	ended := msg.End
+	var body []byte
 	if ended {
-		delete(c.pending, msg.ChannelID)
+		pending.started = true
+		body = pending.body.Bytes()
+		pending.body = bytes.Buffer{}
 	}
 	c.pendingMu.Unlock()
-
 	if ended {
-		body := append([]byte(nil), pending.body.Bytes()...)
-		go c.serveWebRequest(pending.ctx, pending.req, body)
+		go c.runPendingRequest(pending, body)
 	}
 }
 
@@ -757,6 +754,27 @@ func (c *webConn) cancelPending(channelID uuid.UUID) {
 	if pending != nil {
 		pending.cancel()
 	}
+}
+
+func (c *webConn) cancelAllPending() {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	for id, pending := range c.pending {
+		delete(c.pending, id)
+		pending.cancel()
+	}
+}
+
+func (c *webConn) runPendingRequest(pending *webPendingRequest, body []byte) {
+	defer func() {
+		c.pendingMu.Lock()
+		if c.pending[pending.req.ChannelID] == pending {
+			delete(c.pending, pending.req.ChannelID)
+		}
+		c.pendingMu.Unlock()
+		pending.cancel()
+	}()
+	c.serveWebRequest(pending.ctx, pending.req, body)
 }
 
 func (c *webConn) serveWebRequest(ctx context.Context, req WebRequestMessage, body []byte) {
@@ -987,8 +1005,12 @@ func buildWebSocketURL(serverURL, token string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported server scheme %q", u.Scheme)
 	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("server URL requires a hostname")
+	}
 	if u.Path == "" || u.Path == "/" {
 		u.Path = "/socket"
+		u.RawPath = ""
 	}
 	hash := sha256.Sum256([]byte(token))
 	q := u.Query()
@@ -1009,10 +1031,18 @@ func buildBackendURL(baseURL, requestPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	escapedPath := joinWebPath(base.EscapedPath(), rel.EscapedPath())
+	path, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		return "", err
+	}
 	target := *base
-	target.Path = joinWebPath(base.Path, rel.Path)
+	target.Path = path
+	target.RawPath = escapedPath
 	target.RawQuery = rel.RawQuery
+	target.ForceQuery = rel.ForceQuery
 	target.Fragment = ""
+	target.RawFragment = ""
 	return target.String(), nil
 }
 

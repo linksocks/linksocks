@@ -107,7 +107,7 @@ const (
 	//   - M (high nibble) is the MAJOR version
 	//   - N (low nibble) is the MINOR version
 	//
-	// Example: 0x04 => major=0, minor=4 (protocol V1).
+	// Example: 0x05 => major=0, minor=5 (protocol V1).
 	//
 	// Versioning rules:
 	//   - Adding a message type requires a MINOR version bump.
@@ -127,8 +127,8 @@ const (
 	// frames by channel ID, and direct-mode signaling is sealed the same way so
 	// peer addresses never reach it in plaintext. V2 clients MUST NOT fall back
 	// to V1 peers or relays.
-	ProtocolVersionV1 = byte(0x04)
-	ProtocolVersionV2 = byte(0x21)
+	ProtocolVersionV1 = byte(0x05)
+	ProtocolVersionV2 = byte(0x22)
 
 	// ProtocolVersion is the generation stamped on frames sent by this build.
 	ProtocolVersion = ProtocolVersionV2
@@ -204,7 +204,14 @@ const (
 	// Compression flags
 	DataCompressionNone = byte(0x00)
 	DataCompressionGzip = byte(0x01)
+
+	CapabilityTCPHalfClose = uint32(1 << 0)
+	SupportedCapabilities  = CapabilityTCPHalfClose
 )
+
+func negotiateCapabilities(peer uint32) uint32 {
+	return peer & SupportedCapabilities
+}
 
 // protocolKnownMinorForMajor returns the newest minor version this build
 // knows for a protocol generation, so peers can be compared against the right
@@ -285,9 +292,10 @@ type BaseMessage interface {
 
 // AuthMessage represents an authentication request
 type AuthMessage struct {
-	Token    string    `json:"token"`
-	Reverse  bool      `json:"reverse"`
-	Instance uuid.UUID `json:"instance"`
+	Token        string    `json:"token"`
+	Reverse      bool      `json:"reverse"`
+	Instance     uuid.UUID `json:"instance"`
+	Capabilities uint32    `json:"capabilities,omitempty"`
 }
 
 func (m AuthMessage) GetType() string {
@@ -300,7 +308,8 @@ type AuthResponseMessage struct {
 	Error   string `json:"error,omitempty"`
 	// Token is the actual token assigned by the server, returned
 	// when the client authenticated with the anonymous token.
-	Token string `json:"token,omitempty"`
+	Token        string `json:"token,omitempty"`
+	Capabilities uint32 `json:"capabilities,omitempty"`
 }
 
 func (m AuthResponseMessage) GetType() string {
@@ -350,8 +359,9 @@ func (m DataMessage) GetType() string {
 
 // DisconnectMessage represents a connection termination message
 type DisconnectMessage struct {
-	ChannelID uuid.UUID `json:"channel_id"`
-	Error     string    `json:"error,omitempty"`
+	ChannelID  uuid.UUID `json:"channel_id"`
+	Error      string    `json:"error,omitempty"`
+	CloseWrite bool      `json:"close_write,omitempty"`
 }
 
 func (m DisconnectMessage) GetType() string {
@@ -419,6 +429,7 @@ type DirectCapabilitiesMessage struct {
 	Discoveries     []string          `json:"discoveries,omitempty"`
 	PublicKey       []byte            `json:"public_key,omitempty"`
 	ProtocolVersion byte              `json:"protocol_version,omitempty"`
+	Capabilities    uint32            `json:"capabilities,omitempty"`
 	// Sealed signals that this message is only a key announcement: candidates
 	// and every later signaling message travel inside DirectSealedMessage.
 	Sealed bool `json:"sealed,omitempty"`
@@ -455,6 +466,7 @@ type DirectRendezvousMessage struct {
 	Candidates      []DirectCandidate `json:"candidates,omitempty"`
 	PublicKey       []byte            `json:"public_key,omitempty"`
 	ProtocolVersion byte              `json:"protocol_version,omitempty"`
+	Capabilities    uint32            `json:"capabilities,omitempty"`
 }
 
 func (m DirectRendezvousMessage) GetType() string {
@@ -759,6 +771,9 @@ func PackMessage(msg BaseMessage) ([]byte, error) {
 // explicit protocol version byte. Relays use this to answer each connection
 // with the protocol generation that connection negotiated.
 func PackMessageWithVersion(msg BaseMessage, version byte) ([]byte, error) {
+	if err := validateBinaryMessageFields(msg); err != nil {
+		return nil, err
+	}
 	// Start with version
 	buf := []byte{version}
 
@@ -773,6 +788,9 @@ func PackMessageWithVersion(msg BaseMessage, version byte) ([]byte, error) {
 			return nil, fmt.Errorf("invalid Instance: %w", err)
 		}
 		buf = append(buf, instanceID...)
+		if m.Capabilities != 0 {
+			buf = append(buf, byte(m.Capabilities>>24), byte(m.Capabilities>>16), byte(m.Capabilities>>8), byte(m.Capabilities))
+		}
 		return buf, nil
 
 	case AuthResponseMessage:
@@ -781,9 +799,12 @@ func PackMessageWithVersion(msg BaseMessage, version byte) ([]byte, error) {
 		if !m.Success {
 			buf = append(buf, byte(len(m.Error)))
 			buf = append(buf, []byte(m.Error)...)
-		} else if m.Token != "" {
+		} else if m.Token != "" || m.Capabilities != 0 {
 			buf = append(buf, byte(len(m.Token)))
 			buf = append(buf, []byte(m.Token)...)
+		}
+		if m.Success && m.Capabilities != 0 {
+			buf = append(buf, byte(m.Capabilities>>24), byte(m.Capabilities>>16), byte(m.Capabilities>>8), byte(m.Capabilities))
 		}
 		return buf, nil
 
@@ -867,9 +888,12 @@ func PackMessageWithVersion(msg BaseMessage, version byte) ([]byte, error) {
 			return nil, fmt.Errorf("invalid ChannelID: %w", err)
 		}
 		buf = append(buf, channelID...)
-		if m.Error != "" {
+		if m.Error != "" || m.CloseWrite {
 			buf = append(buf, byte(len(m.Error)))
 			buf = append(buf, []byte(m.Error)...)
+		}
+		if m.CloseWrite {
+			buf = append(buf, 1)
 		}
 		return buf, nil
 
@@ -1051,6 +1075,64 @@ func PackMessageWithVersion(msg BaseMessage, version byte) ([]byte, error) {
 	}
 }
 
+func validateBinaryMessageFields(msg BaseMessage) error {
+	checkString := func(name, value string) error {
+		if len(value) > 255 {
+			return fmt.Errorf("%s exceeds 255 bytes", name)
+		}
+		return nil
+	}
+	checkPort := func(name string, port int) error {
+		if port < 0 || port > 65535 {
+			return fmt.Errorf("%s is outside the uint16 range", name)
+		}
+		return nil
+	}
+	switch m := msg.(type) {
+	case AuthMessage:
+		return checkString("token", m.Token)
+	case AuthResponseMessage:
+		if !m.Success {
+			return checkString("error", m.Error)
+		}
+		return checkString("token", m.Token)
+	case ConnectMessage:
+		if m.Protocol == "tcp" {
+			if err := checkString("address", m.Address); err != nil {
+				return err
+			}
+			return checkPort("port", m.Port)
+		}
+	case ConnectResponseMessage:
+		if !m.Success {
+			return checkString("error", m.Error)
+		}
+	case DataMessage:
+		if m.Protocol == "udp" {
+			if err := checkString("address", m.Address); err != nil {
+				return err
+			}
+			if err := checkString("target address", m.TargetAddr); err != nil {
+				return err
+			}
+			if err := checkPort("port", m.Port); err != nil {
+				return err
+			}
+			return checkPort("target port", m.TargetPort)
+		}
+	case DisconnectMessage:
+		return checkString("error", m.Error)
+	case ConnectorMessage:
+		return checkString("connector token", m.ConnectorToken)
+	case ConnectorResponseMessage:
+		if !m.Success {
+			return checkString("error", m.Error)
+		}
+		return checkString("connector token", m.ConnectorToken)
+	}
+	return nil
+}
+
 func packJSONMessage(buf []byte, msgType byte, msg any, name string) ([]byte, error) {
 	buf = append(buf, msgType)
 	jsonData, err := json.Marshal(msg)
@@ -1139,7 +1221,12 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid Instance: %w", err)
 		}
-		return AuthMessage{Token: token, Reverse: reverse, Instance: instance}, nil
+		msg := AuthMessage{Token: token, Reverse: reverse, Instance: instance}
+		capabilityOffset := 1 + tokenLen + 1 + 16
+		if len(payload) >= capabilityOffset+4 {
+			msg.Capabilities = uint32(payload[capabilityOffset])<<24 | uint32(payload[capabilityOffset+1])<<16 | uint32(payload[capabilityOffset+2])<<8 | uint32(payload[capabilityOffset+3])
+		}
+		return msg, nil
 
 	case BinaryTypeAuthResponse:
 		if len(payload) < 1 {
@@ -1153,6 +1240,10 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 				return nil, fmt.Errorf("invalid auth response token length")
 			}
 			msg.Token = string(payload[2 : 2+tokenLen])
+			capabilityOffset := 2 + tokenLen
+			if len(payload) >= capabilityOffset+4 {
+				msg.Capabilities = uint32(payload[capabilityOffset])<<24 | uint32(payload[capabilityOffset+1])<<16 | uint32(payload[capabilityOffset+2])<<8 | uint32(payload[capabilityOffset+3])
+			}
 		} else if !success && len(payload) > 1 {
 			errorLen := int(payload[1])
 			if len(payload) < 2+errorLen {
@@ -1300,6 +1391,9 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 			}
 			if errLen > 0 {
 				msg.Error = string(payload[17 : 17+errLen])
+			}
+			if len(payload) > 17+errLen {
+				msg.CloseWrite = payload[17+errLen] != 0
 			}
 		}
 		return msg, nil

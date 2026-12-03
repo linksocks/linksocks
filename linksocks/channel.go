@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -153,6 +154,9 @@ var errRelayResumeRefused = errors.New("relay resume refused")
 // re-establish the channel through a fresh end-to-end session instead, so the
 // payload never leaves the encryption.
 func (c *logicalChannel) recoverWrite(failed MessageWriter, msg BaseMessage, migration bool, cause error) error {
+	if w, ok := failed.(*directQUICChannelWriter); ok && w.relayResumeDisabled() {
+		return errRelayResumeRefused
+	}
 	refuser, refuses := failed.(relayFallbackRefuser)
 	if !refuses || !refuser.RefuseRelayFallback() {
 		if err := c.switchToFallback("write failure"); err != nil {
@@ -295,6 +299,50 @@ func (c *logicalChannel) currentWriter() MessageWriter {
 	w := c.writer
 	c.mu.Unlock()
 	return w
+}
+
+type peerCapabilitiesProvider interface {
+	PeerCapabilities() uint32
+}
+
+func (c *logicalChannel) supportsTCPHalfClose() bool {
+	writer := c.currentWriter()
+	provider, ok := writer.(peerCapabilitiesProvider)
+	return ok && provider.PeerCapabilities()&CapabilityTCPHalfClose != 0
+}
+
+func (c *logicalChannel) writerSnapshot() (MessageWriter, uint64) {
+	c.mu.Lock()
+	writer, generation := c.writer, c.writerGen
+	c.mu.Unlock()
+	return writer, generation
+}
+
+func (c *logicalChannel) isDirectRegistration(writer MessageWriter, request ConnectMessage) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.path != channelPathDirect || c.protocol != request.Protocol || c.request != request {
+		return false
+	}
+	if c.writer == nil || writer == nil {
+		return c.writer == nil && writer == nil
+	}
+	writerType := reflect.TypeOf(c.writer)
+	return writerType == reflect.TypeOf(writer) && writerType.Comparable() && c.writer == writer
+}
+
+func (c *logicalChannel) closeIfGeneration(generation uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writerGen != generation {
+		return false
+	}
+	if !c.closed {
+		c.closed = true
+		c.writer = nil
+		c.wakeResumeWaitersLocked()
+	}
+	return true
 }
 
 func (c *logicalChannel) switchToFallback(reason string) error {

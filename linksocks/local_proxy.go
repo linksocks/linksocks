@@ -62,6 +62,14 @@ func (c *bufferedConn) Reader() *bufio.Reader {
 	return c.reader
 }
 
+func (c *bufferedConn) CloseWrite() error {
+	writer, ok := c.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return fmt.Errorf("underlying connection %T does not support half-close", c.Conn)
+	}
+	return writer.CloseWrite()
+}
+
 // detectLocalProxyProtocol peeks the first byte to distinguish SOCKS5 from HTTP.
 // SOCKS5 always starts with 0x05; HTTP methods start with printable ASCII.
 func detectLocalProxyProtocol(reader *bufio.Reader) (localProxyProtocol, error) {

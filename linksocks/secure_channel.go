@@ -149,6 +149,14 @@ func (h *secureHub) session(channelID uuid.UUID) (*secureSession, bool) {
 	return v.(*secureSession), true
 }
 
+func (h *secureHub) deliverControl(channelID uuid.UUID, msg BaseMessage) bool {
+	session, ok := h.session(channelID)
+	if !ok {
+		return false
+	}
+	return session.deliverControl(msg)
+}
+
 func (h *secureHub) register(s *secureSession) bool {
 	h.warmMu.Lock()
 	if h.closed {
@@ -257,7 +265,9 @@ func (h *secureHub) wakeWaiters(channelID uuid.UUID) {
 // remove drops a session registration if it still points at s, so a session
 // being torn down can never unregister a newer one that took its place.
 func (h *secureHub) remove(s *secureSession) {
-	h.sessions.CompareAndDelete(s.channelID, s)
+	if h.sessions.CompareAndDelete(s.channelID, s) && h.client == nil {
+		h.relay.serverChannelOwners.Delete(s.channelID)
+	}
 }
 
 // close tears the session for a channel down, if any, and unregisters it.
@@ -390,7 +400,7 @@ func (h *secureHub) newSession(link MessageWriter, channelID uuid.UUID, initiato
 		channelID: channelID,
 		initiator: initiator,
 		log:       h.log.With().Str("channel_id", channelID.String()).Logger(),
-		inbound:   make(chan []byte, secureInboundQueue),
+		inbound:   make(chan secureInboundFrame, secureInboundQueue),
 		ready:     make(chan struct{}),
 		done:      make(chan struct{}),
 		authWait:  make(chan struct{}),
@@ -413,11 +423,9 @@ func (h *secureHub) newSession(link MessageWriter, channelID uuid.UUID, initiato
 // for an unknown channel is answered with a plaintext disconnect so the relay
 // tears the stale binding down.
 //
-// accessCheck, when non-nil, is consulted on the relay-dialer role before the
-// sealed destination is dialed: the relay is a party to the handshake there,
-// so token-bound destination rules stay enforceable even though the address
-// never crosses the wire in plaintext.
-func (h *secureHub) acceptChannel(link MessageWriter, m ChannelOpenMessage, accessCheck func(ConnectMessage) error) {
+// Token-bound dial rules apply to decrypted connection requests and UDP
+// datagrams when the relay itself is the secure channel responder.
+func (h *secureHub) acceptChannel(link MessageWriter, m ChannelOpenMessage, dialAccess *AccessControl) {
 	// Client-side responders write through the dynamic relay writer so their
 	// frames follow the live link across reconnects; the relay keeps the
 	// forward client's link and updates it on resume.
@@ -446,7 +454,7 @@ func (h *secureHub) acceptChannel(link MessageWriter, m ChannelOpenMessage, acce
 		h.log.Warn().Err(err).Msg("Failed to start secure channel responder")
 		return
 	}
-	sess.accessCheck = accessCheck
+	sess.dialAccess = dialAccess
 	if !h.register(sess) {
 		return
 	}
@@ -457,6 +465,11 @@ func (h *secureHub) acceptChannel(link MessageWriter, m ChannelOpenMessage, acce
 // MessageWriter for the channel's pumps: WriteMessage seals, and decrypted
 // inbound traffic is either delivered to the channel queue (initiator) or
 // dispatched directly into the client (responder).
+type secureInboundFrame struct {
+	ciphertext []byte
+	control    BaseMessage
+}
+
 type secureSession struct {
 	hub       *secureHub
 	link      MessageWriter
@@ -468,11 +481,10 @@ type secureSession struct {
 	// local proxy pump consumes them as if they came from the relay.
 	queue chan BaseMessage
 
-	// accessCheck, when set on a relay-dialer responder, vets the decrypted
-	// connect request before the relay dials its destination.
-	accessCheck func(ConnectMessage) error
+	// Dial rules for a relay-dialer responder.
+	dialAccess *AccessControl
 
-	inbound chan []byte
+	inbound chan secureInboundFrame
 
 	ready  chan struct{}
 	done   chan struct{}
@@ -504,6 +516,14 @@ type secureSession struct {
 
 func (s *secureSession) Label() string {
 	return fmt.Sprintf("secure/%s", s.channelID)
+}
+
+func (s *secureSession) PeerCapabilities() uint32 {
+	provider, ok := s.link.(peerCapabilitiesProvider)
+	if !ok {
+		return 0
+	}
+	return provider.PeerCapabilities()
 }
 
 // WriteMessage seals one protocol message and ships it as a SealedMessage
@@ -619,30 +639,46 @@ func (s *secureSession) setLink(link MessageWriter) {
 // channel down is not the one that gets lost.
 func (s *secureSession) deliver(data []byte) {
 	s.log.Trace().Int("bytes", len(data)).Msg("Sealed frame received")
+	frame := secureInboundFrame{ciphertext: data}
 	select {
-	case s.inbound <- data:
+	case s.inbound <- frame:
 		return
 	default:
 	}
 	select {
-	case s.inbound <- data:
+	case s.inbound <- frame:
 	case <-s.done:
 	}
 }
 
-func (s *secureSession) receive() ([]byte, bool) {
-	// Frames buffered before the session closed must still be decrypted and
-	// dispatched; only an empty buffer ends the loop.
+func (s *secureSession) deliverControl(msg BaseMessage) bool {
+	frame := secureInboundFrame{control: msg}
 	select {
-	case ct := <-s.inbound:
-		return ct, true
+	case s.inbound <- frame:
+		return true
 	default:
 	}
 	select {
-	case ct := <-s.inbound:
-		return ct, true
+	case s.inbound <- frame:
+		return true
 	case <-s.done:
-		return nil, false
+		return false
+	}
+}
+
+func (s *secureSession) receive() (secureInboundFrame, bool) {
+	// Frames buffered before the session closed must still be decrypted and
+	// dispatched; only an empty buffer ends the loop.
+	select {
+	case frame := <-s.inbound:
+		return frame, true
+	default:
+	}
+	select {
+	case frame := <-s.inbound:
+		return frame, true
+	case <-s.done:
+		return secureInboundFrame{}, false
 	}
 }
 
@@ -652,8 +688,11 @@ func (s *secureSession) awaitFrame(timeout time.Duration) ([]byte, error) {
 	select {
 	case <-s.done:
 		return nil, errSecureSessionClosed
-	case ct := <-s.inbound:
-		return ct, nil
+	case frame := <-s.inbound:
+		if frame.control != nil {
+			return nil, fmt.Errorf("secure channel: unexpected %s during handshake", frame.control.GetType())
+		}
+		return frame.ciphertext, nil
 	case <-t.C:
 		return nil, errors.New("secure channel: handshake step timed out")
 	}
@@ -778,9 +817,16 @@ func (s *secureSession) run() {
 	}
 
 	for {
-		ct, ok := s.receive()
+		frame, ok := s.receive()
 		if !ok {
 			return
+		}
+		if frame.control != nil {
+			if s.idleTimer != nil {
+				s.idleTimer.Stop()
+			}
+			s.dispatch(frame.control)
+			continue
 		}
 		s.mu.Lock()
 		recv := s.recv
@@ -789,7 +835,7 @@ func (s *secureSession) run() {
 			s.fail(errors.New("secure channel: transport key missing"))
 			return
 		}
-		pt, err := recv.Decrypt(nil, nil, ct)
+		pt, err := recv.Decrypt(nil, nil, frame.ciphertext)
 		if err != nil {
 			s.fail(fmt.Errorf("secure channel decrypt: %w", err))
 			return
@@ -884,6 +930,10 @@ func (s *secureSession) installCiphers(initToResp, respToInit *noise.CipherState
 // pump through the channel queue; the responder dials (either a provider
 // client or the relay itself for a forward client's entry).
 func (s *secureSession) dispatch(msg BaseMessage) {
+	if id, ok := serverChannelMessageID(msg); ok && id != s.channelID {
+		s.log.Warn().Msg("Dropping message for a different secure channel")
+		return
+	}
 	c := s.hub.client
 	switch m := msg.(type) {
 	case ConnectMessage:
@@ -895,22 +945,6 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 			c.handleSecureConnect(s, m)
 			return
 		}
-		// The relay dials for a forward client: token-bound destination
-		// rules still apply here because the relay is a party to this
-		// handshake and decrypts the request.
-		if s.accessCheck != nil {
-			if err := s.accessCheck(m); err != nil {
-				s.hub.log.Warn().
-					Str("channel_id", m.ChannelID.String()).
-					Err(err).
-					Msg("Sealed connect blocked by relay access control")
-				resp := ConnectResponseMessage{ChannelID: m.ChannelID, Success: false, Error: err.Error()}
-				if werr := s.WriteMessage(resp); werr != nil {
-					s.hub.log.Debug().Err(werr).Msg("Failed to report blocked sealed connect")
-				}
-				return
-			}
-		}
 		// Reserve the channel queue before the dial so replies cannot
 		// overtake it, then run the same network handler the plaintext path
 		// uses.
@@ -919,7 +953,7 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 			s.hub.relay.messageQueues.Store(m.ChannelID, msgChan)
 		}
 		go func() {
-			if err := s.hub.relay.HandleNetworkConnection(context.Background(), s, m); err != nil && !errors.Is(err, context.Canceled) {
+			if err := s.hub.relay.HandleNetworkConnection(withDialAccessControl(context.Background(), s.dialAccess), s, m); err != nil && !errors.Is(err, context.Canceled) {
 				s.hub.log.Debug().Err(err).Msg("Error handling secure network connection")
 			}
 		}()
@@ -973,6 +1007,16 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 		s.handleChannelAuth(m)
 
 	case DisconnectMessage:
+		if m.CloseWrite {
+			if s.initiator {
+				s.deliverToQueue(m)
+				return
+			}
+			if !s.hub.relay.deliverChannelControl(m.ChannelID, m) {
+				s.hub.relay.disconnectChannel(m.ChannelID)
+			}
+			return
+		}
 		// Normal teardown Disconnects travel plaintext; a sealed one is only
 		// a safety net.
 		if s.initiator {
@@ -1166,6 +1210,9 @@ func (r *Relay) openProxyChannel(ws MessageWriter) (uuid.UUID, chan BaseMessage,
 	}
 
 	channelID := uuid.New()
+	if link, ok := ws.(*WSConn); ok && link.serverPrincipal != nil {
+		r.serverChannelOwners.Store(channelID, link.serverPrincipal)
+	}
 	queue := make(chan BaseMessage, 1000)
 	r.messageQueues.Store(channelID, queue)
 	r.flushOrphanData(channelID, queue)

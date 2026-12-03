@@ -259,6 +259,9 @@ func (r *Relay) checkEntryAccess(ctx context.Context, host string, port int) err
 // checkDialAccess verifies a destination before dialing against the
 // relay-wide dial rule.
 func (r *Relay) checkDialAccess(ctx context.Context, host string, port int) error {
+	if err := r.checkRule(dialAccessControlFromContext(ctx), host, port); err != nil {
+		return err
+	}
 	return r.checkRule(r.DialAccessControl(), host, port)
 }
 
@@ -362,8 +365,10 @@ type orphanData struct {
 // Relay handles stream transport between SOCKS5 and WebSocket
 type Relay struct {
 	log                  zerolog.Logger
+	channelLifecycleMu   sync.Mutex
 	messageQueues        sync.Map // map[uuid.UUID]chan Message
 	logicalChannels      sync.Map // map[uuid.UUID]*logicalChannel
+	serverChannelOwners  sync.Map // map[uuid.UUID]*serverChannelPrincipal
 	tcpChannels          sync.Map // map[uuid.UUID]context.CancelFunc
 	udpChannels          sync.Map // map[uuid.UUID]context.CancelFunc
 	udpClientAddrs       sync.Map // map[uuid.UUID]*net.UDPAddr
@@ -373,8 +378,8 @@ type Relay struct {
 	closeOnce            sync.Once
 	workerWG             sync.WaitGroup
 	connectionSuccessMap sync.Map
-	bufferPool           sync.Pool      // Buffer pool for reusing byte slices
-	cleanupQueue         chan uuid.UUID // Channel for delayed cleanup tasks
+	bufferPool           sync.Pool // Buffer pool for reusing byte slices
+	cleanupQueue         chan channelCleanup
 
 	// secure is non-nil on client-side relays that speak protocol V2. It
 	// owns the end-to-end Noise sessions for relay channels; server-mode
@@ -433,6 +438,43 @@ func (r *Relay) writeWithTransportGrace(ctx context.Context, ch *logicalChannel,
 }
 
 func (r *Relay) registerLogicalChannel(channelID uuid.UUID, protocol string, writer MessageWriter, fallback MessageWriter, path channelPath) *logicalChannel {
+	r.channelLifecycleMu.Lock()
+	defer r.channelLifecycleMu.Unlock()
+	return r.registerLogicalChannelLocked(channelID, protocol, writer, fallback, path)
+}
+
+func (r *Relay) registerLogicalChannelIfAbsent(channelID uuid.UUID, protocol string, writer MessageWriter, fallback MessageWriter, path channelPath) (*logicalChannel, bool) {
+	r.channelLifecycleMu.Lock()
+	defer r.channelLifecycleMu.Unlock()
+	if _, exists := r.logicalChannel(channelID); exists {
+		return nil, false
+	}
+	select {
+	case <-r.done:
+		return nil, false
+	default:
+	}
+	return r.registerLogicalChannelLocked(channelID, protocol, writer, fallback, path), true
+}
+
+func (r *Relay) registerLogicalChannelForConnect(channelID uuid.UUID, protocol string, writer MessageWriter, fallback MessageWriter, request ConnectMessage) (*logicalChannel, bool) {
+	r.channelLifecycleMu.Lock()
+	defer r.channelLifecycleMu.Unlock()
+	if existing, exists := r.logicalChannel(channelID); exists {
+		if existing.isDirectRegistration(writer, request) {
+			return existing, true
+		}
+		return nil, false
+	}
+	select {
+	case <-r.done:
+		return nil, false
+	default:
+	}
+	return r.registerLogicalChannelLocked(channelID, protocol, writer, fallback, channelPathRelay), true
+}
+
+func (r *Relay) registerLogicalChannelLocked(channelID uuid.UUID, protocol string, writer MessageWriter, fallback MessageWriter, path channelPath) *logicalChannel {
 	if provider, ok := writer.(fallbackWriterProvider); ok {
 		fallback = provider.Fallback()
 	}
@@ -441,10 +483,16 @@ func (r *Relay) registerLogicalChannel(channelID uuid.UUID, protocol string, wri
 	}
 	channel := newLogicalChannel(channelID, protocol, writer, fallback, path)
 	channel.resumeGrace = r.option.TransportGrace
+	select {
+	case <-r.done:
+		channel.Close()
+		return channel
+	default:
+	}
+	r.messageQueues.LoadOrStore(channelID, make(chan BaseMessage, 1000))
 	r.logicalChannels.Store(channelID, channel)
 	return channel
 }
-
 func (r *Relay) logicalChannel(channelID uuid.UUID) (*logicalChannel, bool) {
 	value, ok := r.logicalChannels.Load(channelID)
 	if !ok {
@@ -452,6 +500,24 @@ func (r *Relay) logicalChannel(channelID uuid.UUID) (*logicalChannel, bool) {
 	}
 	channel, ok := value.(*logicalChannel)
 	return channel, ok
+}
+
+func (r *Relay) deliverChannelControl(channelID uuid.UUID, msg BaseMessage) bool {
+	value, ok := r.messageQueues.Load(channelID)
+	if !ok {
+		return false
+	}
+	queue := value.(chan BaseMessage)
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	select {
+	case queue <- msg:
+		return true
+	case <-r.done:
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 // bufferOrphanData retains data for a channel that is not bound yet. There
@@ -543,7 +609,7 @@ func NewRelay(logger zerolog.Logger, option *RelayOption) *Relay {
 		log:          logger,
 		option:       option,
 		done:         make(chan struct{}),
-		cleanupQueue: make(chan uuid.UUID, cleanupQueueSize),
+		cleanupQueue: make(chan channelCleanup, cleanupQueueSize),
 		orphanData:   make(map[uuid.UUID]*orphanData),
 		bufferPool: sync.Pool{
 			New: func() interface{} {
@@ -653,11 +719,11 @@ func (r *Relay) HandleNetworkConnection(ctx context.Context, ws MessageWriter, r
 		}
 		return nil
 	}
-	channel, ok := r.logicalChannel(request.ChannelID)
-	if !ok {
-		channel = r.registerLogicalChannel(request.ChannelID, request.Protocol, ws, ws, channelPathRelay)
-		channel.setRequest(request)
+	channel, created := r.registerLogicalChannelForConnect(request.ChannelID, request.Protocol, ws, ws, request)
+	if !created {
+		return fmt.Errorf("duplicate connect for existing channel %s without resume", request.ChannelID)
 	}
+	channel.setRequest(request)
 	ws = channel
 	if request.Protocol == "tcp" {
 		return r.HandleTCPConnection(ctx, ws, request)
@@ -669,49 +735,28 @@ func (r *Relay) HandleNetworkConnection(ctx context.Context, ws MessageWriter, r
 
 // HandleTCPConnection handles TCP network connection
 func (r *Relay) HandleTCPConnection(ctx context.Context, ws MessageWriter, request ConnectMessage) error {
+	started := false
+	channel, _ := ws.(*logicalChannel)
+	var writerGen uint64
+	if channel != nil {
+		_, writerGen = channel.writerSnapshot()
+	}
+	defer func() {
+		if !started {
+			r.cleanupChannelStateIfCurrent(request.ChannelID, channel, writerGen)
+		}
+	}()
 	if request.Port <= 0 || request.Port > 65535 {
 		return fmt.Errorf("invalid port number: %d", request.Port)
 	}
 
-	if err := r.checkDialAccess(ctx, request.Address, request.Port); err != nil {
-		r.log.Warn().Str("address", request.Address).Int("port", request.Port).Msg("TCP connection blocked by access control")
-		response := ConnectResponseMessage{
-			Success:   false,
-			Error:     err.Error(),
-			ChannelID: request.ChannelID,
-		}
-		r.logMessage(response, "send", ws.Label())
-		if err := ws.WriteMessage(response); err != nil {
-			return fmt.Errorf("write error response error: %w", err)
-		}
-		return nil
-	}
-
-	// Connect to target
-	targetAddr := net.JoinHostPort(request.Address, fmt.Sprintf("%d", request.Port))
-	r.log.Debug().Str("address", request.Address).Int("port", request.Port).
-		Str("target", targetAddr).Msg("Attempting TCP connection to")
-
-	var conn net.Conn
-	var err error
-
-	// Use upstream proxy if configured
-	if r.option.UpstreamProxy != "" {
-		if r.option.UpstreamProxyType == ProxyTypeHTTP {
-			conn, err = r.dialViaHTTP(targetAddr)
-		} else {
-			conn, err = r.dialViaSocks5(targetAddr)
-		}
-	} else {
-		conn, err = net.DialTimeout("tcp", targetAddr, r.option.ConnectTimeout)
-	}
+	conn, err := r.dialTCPDestination(ctx, request.Address, request.Port)
 
 	if err != nil {
 		r.log.Debug().
 			Err(err).
 			Str("address", request.Address).
 			Int("port", request.Port).
-			Str("target", targetAddr).
 			Str("channel_id", request.ChannelID.String()).
 			Msg("Failed to connect to target")
 
@@ -749,6 +794,7 @@ func (r *Relay) HandleTCPConnection(ctx context.Context, ws MessageWriter, reque
 	}
 
 	// Start relay with child context
+	started = true
 	return r.HandleRemoteTCPForward(childCtx, ws, conn, request.ChannelID)
 }
 
@@ -1009,6 +1055,17 @@ func base64Encode(data []byte) string {
 
 // HandleUDPConnection handles UDP network connection
 func (r *Relay) HandleUDPConnection(ctx context.Context, ws MessageWriter, request ConnectMessage) error {
+	started := false
+	channel, _ := ws.(*logicalChannel)
+	var writerGen uint64
+	if channel != nil {
+		_, writerGen = channel.writerSnapshot()
+	}
+	defer func() {
+		if !started {
+			r.cleanupChannelStateIfCurrent(request.ChannelID, channel, writerGen)
+		}
+	}()
 	if request.Address != "" {
 		if err := r.checkDialAccess(ctx, request.Address, request.Port); err != nil {
 			r.log.Warn().Str("address", request.Address).Int("port", request.Port).Msg("UDP connection blocked by access control")
@@ -1070,6 +1127,7 @@ func (r *Relay) HandleUDPConnection(ctx context.Context, ws MessageWriter, reque
 	}
 
 	// Start relay with child context
+	started = true
 	return r.HandleRemoteUDPForward(childCtx, ws, conn, request.ChannelID)
 }
 
@@ -1299,6 +1357,8 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 					_ = socksConn.Close()
 					return fmt.Errorf("unexpected message type for connect response")
 				}
+			case <-ctx.Done():
+				return ctx.Err()
 			case <-time.After(r.option.ConnectTimeout + 5*time.Second):
 				r.log.Debug().Str("channel_id", channelID.String()).Str("addr", targetAddr).Int("port", int(targetPort)).Msg("Connect response timeout waiting on queue")
 				// Return connection failure response to SOCKS client (0x04 = Host unreachable)
@@ -1363,16 +1423,18 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 		return r.HandleSocksTCPForward(ctx, ws, socksConn, channelID)
 
 	case 0x03: // UDP ASSOCIATE
-		// Create UDP socket
-		udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
-		if err != nil {
-			return fmt.Errorf("resolve UDP addr error: %w", err)
+		localTCP, ok := socksConn.LocalAddr().(*net.TCPAddr)
+		if !ok || localTCP.IP == nil || localTCP.IP.IsUnspecified() {
+			sendFailureAndClose(0x01)
+			return fmt.Errorf("UDP association requires a concrete local TCP address")
 		}
-
+		udpAddr := &net.UDPAddr{IP: localTCP.IP, Zone: localTCP.Zone}
 		udpConn, err := net.ListenUDP("udp", udpAddr)
 		if err != nil {
+			sendFailureAndClose(0x01)
 			return fmt.Errorf("listen UDP error: %w", err)
 		}
+		defer udpConn.Close()
 
 		localAddr := udpConn.LocalAddr().(*net.UDPAddr)
 
@@ -1416,6 +1478,8 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 					}
 					return fmt.Errorf("unexpected message type for connect response")
 				}
+			case <-ctx.Done():
+				return ctx.Err()
 			case <-time.After(r.option.ConnectTimeout + 5*time.Second):
 				udpConn.Close()
 				return fmt.Errorf("UDP association response timeout")
@@ -1427,14 +1491,15 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 			}
 		}
 
-		// Send UDP associate response
-		resp := []byte{
-			0x05, // version
-			0x00, // success
-			0x00, // reserved
-			0x01, // IPv4
+		// Advertise the same local interface as the TCP control connection.
+		resp := []byte{0x05, 0x00, 0x00}
+		if ip4 := localAddr.IP.To4(); ip4 != nil {
+			resp = append(resp, 0x01)
+			resp = append(resp, ip4...)
+		} else {
+			resp = append(resp, 0x04)
+			resp = append(resp, localAddr.IP.To16()...)
 		}
-		resp = append(resp, localAddr.IP.To4()...)
 		portBytes := make([]byte, 2)
 		binary.BigEndian.PutUint16(portBytes, uint16(localAddr.Port))
 		resp = append(resp, portBytes...)
@@ -1452,6 +1517,14 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 	default:
 		return fmt.Errorf("unsupported command: %d", cmd)
 	}
+}
+
+func closeTCPWrite(conn net.Conn) error {
+	writer, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		return fmt.Errorf("TCP connection %T does not support half-close", conn)
+	}
+	return writer.CloseWrite()
 }
 
 // HandleRemoteTCPForward handles remote TCP forwarding
@@ -1499,16 +1572,17 @@ func (r *Relay) HandleRemoteTCPForward(ctx context.Context, ws MessageWriter, re
 						if !ok {
 							return
 						}
+						if disconnect, ok := msg.(DisconnectMessage); ok {
+							if disconnect.CloseWrite {
+								_ = closeTCPWrite(remoteConn)
+								continue
+							}
+							return
+						}
 						dataMsg, ok := msg.(DataMessage)
 						if !ok {
-							if msg != nil {
-								r.log.Debug().Str("type", msg.GetType()).Msg("Unexpected message type for data")
-							} else {
-								r.log.Debug().Msg("Nil message received, skipping")
-							}
 							continue
 						}
-						// Update activity time
 						r.updateActivityTime(channelID)
 						if _, err := remoteConn.Write(dataMsg.Data); err != nil {
 							errChan <- fmt.Errorf("remote write error: %w", err)
@@ -1526,31 +1600,33 @@ func (r *Relay) HandleRemoteTCPForward(ctx context.Context, ws MessageWriter, re
 				}
 			case msg, ok := <-msgChan:
 				if !ok {
-					// Channel closed; exit goroutine cleanly
+					return
+				}
+				if disconnect, ok := msg.(DisconnectMessage); ok {
+					if disconnect.CloseWrite {
+						if err := closeTCPWrite(remoteConn); err != nil {
+							errChan <- fmt.Errorf("remote half-close error: %w", err)
+							return
+						}
+						continue
+					}
+					errChan <- fmt.Errorf("remote channel disconnected: %s", disconnect.Error)
 					return
 				}
 				dataMsg, ok := msg.(DataMessage)
 				if !ok {
-					// msg may be non-nil but not DataMessage; avoid nil interface deref
 					if msg != nil {
 						r.log.Debug().Str("type", msg.GetType()).Msg("Unexpected message type for data")
-					} else {
-						r.log.Debug().Msg("Nil message received, skipping")
 					}
 					continue
 				}
-				// Update activity time
 				r.updateActivityTime(channelID)
-
-				_, err := remoteConn.Write(dataMsg.Data)
-				if err != nil {
+				if _, err := remoteConn.Write(dataMsg.Data); err != nil {
 					errChan <- fmt.Errorf("remote write error: %w", err)
 					return
 				}
 				if dataMsg.Sequence != 0 {
-					if channel, ok := r.logicalChannel(channelID); ok {
-						_ = channel.acknowledgeMessage(dataMsg.Sequence)
-					}
+					_ = channel.acknowledgeMessage(dataMsg.Sequence)
 				}
 				r.log.Trace().Int("size", len(dataMsg.Data)).Msg("Sent TCP data to target")
 			}
@@ -1795,7 +1871,6 @@ func (r *Relay) HandleSocksTCPForward(ctx context.Context, ws MessageWriter, soc
 	// SOCKS to WebSocket
 	go func() {
 		defer wg.Done()
-		defer cancel() // Ensure context is cancelled on exit
 
 		sendManager := NewSendManager(ctx, r.log, channelID, ws, r, "tcp", errChan)
 		sendManager.ProcessReads(socksConn)
@@ -1815,19 +1890,18 @@ func (r *Relay) HandleSocksTCPForward(ctx context.Context, ws MessageWriter, soc
 						if !ok {
 							return
 						}
-						// Type assert to DataMessage
+						if disconnect, ok := msg.(DisconnectMessage); ok {
+							if disconnect.CloseWrite {
+								_ = closeTCPWrite(socksConn)
+								continue
+							}
+							return
+						}
 						dataMsg, ok := msg.(DataMessage)
 						if !ok {
-							if msg != nil {
-								r.log.Debug().Str("type", msg.GetType()).Msg("Unexpected message type for data")
-							} else {
-								r.log.Debug().Msg("Nil message received, skipping")
-							}
 							continue
 						}
-						// Update activity time
 						r.updateActivityTime(channelID)
-
 						if _, err := socksConn.Write(dataMsg.Data); err != nil {
 							errChan <- fmt.Errorf("socks write error: %w", err)
 							return
@@ -1844,12 +1918,8 @@ func (r *Relay) HandleSocksTCPForward(ctx context.Context, ws MessageWriter, soc
 				}
 			case msg, ok := <-msgChan:
 				if !ok {
-					// Channel closed; exit goroutine cleanly
 					return
 				}
-				// A refusal that reaches the running pump belongs to a resume
-				// attempt: the peer could not bind this channel, so the
-				// connection has no transport anymore.
 				if resp, isResp := msg.(ConnectResponseMessage); isResp && !resp.Success {
 					reason := resp.Error
 					if reason == "" {
@@ -1858,28 +1928,31 @@ func (r *Relay) HandleSocksTCPForward(ctx context.Context, ws MessageWriter, soc
 					errChan <- fmt.Errorf("channel refused: %s", reason)
 					return
 				}
-				// Type assert to DataMessage
+				if disconnect, ok := msg.(DisconnectMessage); ok {
+					if disconnect.CloseWrite {
+						if err := closeTCPWrite(socksConn); err != nil {
+							errChan <- fmt.Errorf("socks half-close error: %w", err)
+							return
+						}
+						continue
+					}
+					errChan <- fmt.Errorf("remote channel disconnected: %s", disconnect.Error)
+					return
+				}
 				dataMsg, ok := msg.(DataMessage)
 				if !ok {
 					if msg != nil {
 						r.log.Debug().Str("type", msg.GetType()).Msg("Unexpected message type for data")
-					} else {
-						r.log.Debug().Msg("Nil message received, skipping")
 					}
 					continue
 				}
-				// Update activity time
 				r.updateActivityTime(channelID)
-
-				_, err := socksConn.Write(dataMsg.Data)
-				if err != nil {
+				if _, err := socksConn.Write(dataMsg.Data); err != nil {
 					errChan <- fmt.Errorf("socks write error: %w", err)
 					return
 				}
 				if dataMsg.Sequence != 0 {
-					if channel, ok := r.logicalChannel(channelID); ok {
-						_ = channel.acknowledgeMessage(dataMsg.Sequence)
-					}
+					_ = channel.acknowledgeMessage(dataMsg.Sequence)
 				}
 				r.log.Trace().Int("size", len(dataMsg.Data)).Msg("Sent TCP data to SOCKS")
 			}
@@ -1956,6 +2029,7 @@ func (r *Relay) HandleSocksUDPForward(ctx context.Context, ws MessageWriter, udp
 	}()
 
 	// UDP to WebSocket with SOCKS5 header handling
+	controlPeer, _ := socksConn.RemoteAddr().(*net.TCPAddr)
 	go func() {
 		defer wg.Done()
 		defer cancel() // Cancel context when this goroutine exits
@@ -1969,6 +2043,9 @@ func (r *Relay) HandleSocksUDPForward(ctx context.Context, ws MessageWriter, udp
 				return
 			}
 
+			if controlPeer != nil && !controlPeer.IP.Equal(remoteAddr.IP) {
+				continue
+			}
 			targetAddr, targetPort, payload, err := parseSOCKSUDPDatagram(buffer[:n])
 			if err != nil {
 				r.log.Trace().Err(err).Msg("Invalid SOCKS UDP datagram")
@@ -2128,6 +2205,7 @@ func (r *Relay) Close() {
 			r.secure.closeAll()
 		}
 
+		r.channelLifecycleMu.Lock()
 		r.logicalChannels.Range(func(key, value interface{}) bool {
 			if channel, ok := value.(*logicalChannel); ok {
 				channel.Close()
@@ -2135,6 +2213,7 @@ func (r *Relay) Close() {
 			r.logicalChannels.Delete(key)
 			return true
 		})
+		r.channelLifecycleMu.Unlock()
 		r.orphanMu.Lock()
 		for channelID, orphan := range r.orphanData {
 			if orphan.timer != nil {
@@ -2160,6 +2239,7 @@ func (r *Relay) Close() {
 			return true
 		})
 
+		r.serverChannelOwners.Clear()
 		r.messageQueues.Range(func(key, value interface{}) bool {
 			r.messageQueues.Delete(key)
 			return true
@@ -2187,47 +2267,98 @@ func (r *Relay) determineCompression(dataSize int) byte {
 	return DataCompressionNone
 }
 
-// disconnectChannel handles cleanup of channel resources
+type channelCleanup struct {
+	id        uuid.UUID
+	deadline  time.Time
+	channel   *logicalChannel
+	writerGen uint64
+}
+
+// disconnectChannel handles cleanup of channel resources.
 func (r *Relay) disconnectChannel(channelID uuid.UUID) {
+	channel, _ := r.logicalChannel(channelID)
+	var writerGen uint64
+	if channel != nil {
+		_, writerGen = channel.writerSnapshot()
+	}
+	r.disconnectChannelAtGeneration(channelID, channel, writerGen)
+}
+
+func (r *Relay) disconnectChannelAtGeneration(channelID uuid.UUID, channel *logicalChannel, writerGen uint64) {
 	select {
 	case <-r.done:
 		return
 	default:
 	}
+	delay := r.option.ChannelCleanupDelay
+	if delay <= 0 {
+		delay = channelCleanupDelay
+	}
+	task := channelCleanup{id: channelID, deadline: time.Now().Add(delay), channel: channel, writerGen: writerGen}
 	select {
 	case <-r.done:
 		return
-	case r.cleanupQueue <- channelID:
+	case r.cleanupQueue <- task:
 		r.log.Trace().Str("channel_id", channelID.String()).Msg("Queued channel for cleanup")
 	}
 }
 
-// cleanupWorker processes cleanup tasks from the queue
+// cleanupWorker processes cleanup tasks from the queue.
 func (r *Relay) cleanupWorker() {
 	for {
 		select {
 		case <-r.done:
 			return
-		case channelID := <-r.cleanupQueue:
-			r.doCleanup(channelID)
+		case task := <-r.cleanupQueue:
+			r.doCleanup(task)
 		}
 	}
 }
 
-// doCleanup performs the actual cleanup with delay
-func (r *Relay) doCleanup(channelID uuid.UUID) {
-	r.log.Trace().Str("channel_id", channelID.String()).Msg("Disconnecting channel")
-	delay := r.option.ChannelCleanupDelay
-	if delay <= 0 {
-		delay = channelCleanupDelay
-	}
-	timer := time.NewTimer(delay)
+// doCleanup waits only for the remaining grace period of the queued task.
+func (r *Relay) doCleanup(task channelCleanup) {
+	timer := time.NewTimer(time.Until(task.deadline))
 	defer timer.Stop()
 	select {
 	case <-r.done:
 		return
 	case <-timer.C:
 	}
+
+	r.channelLifecycleMu.Lock()
+	defer r.channelLifecycleMu.Unlock()
+	current, exists := r.logicalChannel(task.id)
+	if task.channel == nil {
+		if exists {
+			return
+		}
+	} else if !exists || current != task.channel || !task.channel.closeIfGeneration(task.writerGen) {
+		return
+	}
+	r.cleanupChannelStateLocked(task.id)
+}
+
+func (r *Relay) cleanupChannelState(channelID uuid.UUID) {
+	r.channelLifecycleMu.Lock()
+	r.cleanupChannelStateLocked(channelID)
+	r.channelLifecycleMu.Unlock()
+}
+
+func (r *Relay) cleanupChannelStateIfCurrent(channelID uuid.UUID, expected *logicalChannel, writerGen uint64) {
+	r.channelLifecycleMu.Lock()
+	defer r.channelLifecycleMu.Unlock()
+	current, exists := r.logicalChannel(channelID)
+	if expected == nil {
+		if exists {
+			return
+		}
+	} else if !exists || current != expected || !expected.closeIfGeneration(writerGen) {
+		return
+	}
+	r.cleanupChannelStateLocked(channelID)
+}
+
+func (r *Relay) cleanupChannelStateLocked(channelID uuid.UUID) {
 	if cancelVal, ok := r.tcpChannels.LoadAndDelete(channelID); ok {
 		if cancel, ok := cancelVal.(context.CancelFunc); ok {
 			cancel()
@@ -2238,12 +2369,13 @@ func (r *Relay) doCleanup(channelID uuid.UUID) {
 			cancel()
 		}
 	}
+	r.serverChannelOwners.Delete(channelID)
 	r.messageQueues.Delete(channelID)
-	if r.secure != nil {
-		r.secure.close(channelID)
-	}
 	if channel, ok := r.logicalChannels.LoadAndDelete(channelID); ok {
 		channel.(*logicalChannel).Close()
+	}
+	if r.secure != nil {
+		r.secure.close(channelID)
 	}
 	r.udpClientAddrs.Delete(channelID)
 	r.connectionSuccessMap.Delete(channelID)
@@ -2259,31 +2391,36 @@ func (r *Relay) scheduleChannelExpiry(ws MessageWriter, grace time.Duration) {
 	if ws == nil || grace <= 0 {
 		return
 	}
-	var ids []uuid.UUID
+	type pendingExpiry struct {
+		id        uuid.UUID
+		channel   *logicalChannel
+		writerGen uint64
+	}
+	var pending []pendingExpiry
 	r.logicalChannels.Range(func(key, value any) bool {
-		if value.(*logicalChannel).currentWriter() == ws {
-			ids = append(ids, key.(uuid.UUID))
+		channel := value.(*logicalChannel)
+		writer, writerGen := channel.writerSnapshot()
+		if writer == ws {
+			pending = append(pending, pendingExpiry{id: key.(uuid.UUID), channel: channel, writerGen: writerGen})
 		}
 		return true
 	})
-	for _, id := range ids {
-		id := id
+	for _, expiry := range pending {
+		expiry := expiry
 		time.AfterFunc(grace, func() {
-			ch, ok := r.logicalChannel(id)
-			if !ok {
+			channel, ok := r.logicalChannel(expiry.id)
+			if !ok || channel != expiry.channel {
 				return
 			}
-			if ch.currentWriter() != ws {
-				// Rebound onto a live link; no longer pending expiry.
+			writer, writerGen := channel.writerSnapshot()
+			if writer != ws || writerGen != expiry.writerGen {
 				return
 			}
-			// Try to notify the peer before closing so it tears the channel
-			// down promptly; this fails silently while the link is down.
-			disc := DisconnectMessage{ChannelID: id, Error: "transport link not restored"}
-			r.logMessage(disc, "send", ch.Label())
-			_ = ch.WriteMessage(disc)
-			r.disconnectChannel(id)
-			r.log.Warn().Str("channel_id", id.String()).Msg("Channel expired after transport grace")
+			disc := DisconnectMessage{ChannelID: expiry.id, Error: "transport link not restored"}
+			r.logMessage(disc, "send", channel.Label())
+			_ = ws.WriteMessage(disc)
+			r.disconnectChannelAtGeneration(expiry.id, channel, expiry.writerGen)
+			r.log.Warn().Str("channel_id", expiry.id.String()).Msg("Channel expired after transport grace")
 		})
 	}
 }

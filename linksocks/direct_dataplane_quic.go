@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	directQUICFrameHeaderLen = 4
-	directQUICMaxFrameSize   = MaxWebSocketMessageSize
-	directQUICAcceptTimeout  = 5 * time.Second
+	directQUICFrameHeaderLen                       = 4
+	directQUICMaxFrameSize                         = MaxWebSocketMessageSize
+	directQUICAcceptTimeout                        = 5 * time.Second
+	directQUICPlaneClosedCode quic.StreamErrorCode = 1
 )
 
 // DirectQUICDataPlane multiplexes LinkSocks binary messages over QUIC streams.
@@ -29,11 +30,15 @@ const (
 // This layer is transport-only and intentionally does not implement routing
 // policy (relay vs direct). Routing is handled by higher-level state machine.
 type DirectQUICDataPlane struct {
-	log  zerolog.Logger
-	conn *quic.Conn
+	log        zerolog.Logger
+	conn       *quic.Conn
+	openStream func(context.Context) (*quic.Stream, error)
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	mu       sync.Mutex
 	channels map[uuid.UUID]*directQUICChannel
+	opening  map[uuid.UUID]struct{}
 	closed   bool
 
 	serveOnce sync.Once
@@ -46,10 +51,14 @@ func NewDirectQUICDataPlane(conn *quic.Conn, logger zerolog.Logger) (*DirectQUIC
 	if logger.GetLevel() == zerolog.NoLevel {
 		logger = zerolog.Nop()
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &DirectQUICDataPlane{
 		log:      logger,
 		conn:     conn,
+		ctx:      ctx,
+		cancel:   cancel,
 		channels: make(map[uuid.UUID]*directQUICChannel),
+		opening:  make(map[uuid.UUID]struct{}),
 	}, nil
 }
 
@@ -60,6 +69,7 @@ func (p *DirectQUICDataPlane) Close() error {
 		return nil
 	}
 	p.closed = true
+	cancel := p.cancel
 	chs := make([]*directQUICChannel, 0, len(p.channels))
 	for _, ch := range p.channels {
 		chs = append(chs, ch)
@@ -67,8 +77,11 @@ func (p *DirectQUICDataPlane) Close() error {
 	p.channels = make(map[uuid.UUID]*directQUICChannel)
 	p.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	for _, ch := range chs {
-		_ = ch.Close()
+		_ = ch.closeWithCode(directQUICPlaneClosedCode)
 	}
 	return nil
 }
@@ -85,10 +98,42 @@ func (p *DirectQUICDataPlane) RTT() time.Duration {
 	return conn.ConnectionStats().SmoothedRTT
 }
 
-func (p *DirectQUICDataPlane) removeChannel(id uuid.UUID) {
+func (p *DirectQUICDataPlane) removeChannel(id uuid.UUID, channel *directQUICChannel) {
 	p.mu.Lock()
-	delete(p.channels, id)
+	if p.channels[id] == channel {
+		delete(p.channels, id)
+	}
 	p.mu.Unlock()
+}
+
+func (p *DirectQUICDataPlane) openStreamSync(ctx context.Context) (*quic.Stream, error) {
+	if p.openStream != nil {
+		return p.openStream(ctx)
+	}
+	return p.conn.OpenStreamSync(ctx)
+}
+
+func (p *DirectQUICDataPlane) operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.mu.Lock()
+	if p.ctx == nil {
+		p.ctx, p.cancel = context.WithCancel(context.Background())
+	}
+	planeCtx := p.ctx
+	closed := p.closed
+	p.mu.Unlock()
+
+	operationCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(planeCtx, cancel)
+	if closed {
+		cancel()
+	}
+	return operationCtx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (p *DirectQUICDataPlane) OpenChannel(ctx context.Context, req ConnectMessage) (*directQUICChannel, error) {
@@ -108,9 +153,24 @@ func (p *DirectQUICDataPlane) OpenChannel(ctx context.Context, req ConnectMessag
 		p.mu.Unlock()
 		return nil, errors.New("direct quic dataplane: channel already exists")
 	}
+	if _, exists := p.opening[req.ChannelID]; exists {
+		p.mu.Unlock()
+		return nil, errors.New("direct quic dataplane: channel already exists")
+	}
+	if p.opening == nil {
+		p.opening = make(map[uuid.UUID]struct{})
+	}
+	p.opening[req.ChannelID] = struct{}{}
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.opening, req.ChannelID)
+		p.mu.Unlock()
+	}()
 
-	s, err := p.conn.OpenStreamSync(ctx)
+	openCtx, cancelOpen := p.operationContext(ctx)
+	defer cancelOpen()
+	s, err := p.openStreamSync(openCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -122,11 +182,16 @@ func (p *DirectQUICDataPlane) OpenChannel(ctx context.Context, req ConnectMessag
 		_ = ch.Close()
 		return nil, errors.New("direct quic dataplane: closed")
 	}
+	if _, exists := p.channels[req.ChannelID]; exists {
+		p.mu.Unlock()
+		_ = ch.Close()
+		return nil, errors.New("direct quic dataplane: channel already exists")
+	}
 	p.channels[req.ChannelID] = ch
 	p.mu.Unlock()
 
 	if err := ch.WriteMessage(req); err != nil {
-		p.removeChannel(req.ChannelID)
+		p.removeChannel(req.ChannelID, ch)
 		_ = ch.Close()
 		return nil, err
 	}
@@ -140,24 +205,51 @@ func (p *DirectQUICDataPlane) Serve(ctx context.Context, onConnect func(ctx cont
 	if onConnect == nil {
 		return errors.New("direct quic dataplane: nil onConnect")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return errors.New("direct quic dataplane: closed")
+	}
+
+	var startErr error
 	p.serveOnce.Do(func() {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			startErr = errors.New("direct quic dataplane: closed")
+			return
+		}
+		if p.ctx == nil {
+			p.ctx, p.cancel = context.WithCancel(context.Background())
+		}
+		planeCtx := p.ctx
+		p.mu.Unlock()
+
+		serveCtx, cancelServe := context.WithCancel(ctx)
+		stop := context.AfterFunc(planeCtx, cancelServe)
 		go func() {
-			<-ctx.Done()
+			<-serveCtx.Done()
+			stop()
+			cancelServe()
 			_ = p.Close()
 		}()
 
 		go func() {
 			for {
-				s, err := p.conn.AcceptStream(ctx)
+				s, err := p.conn.AcceptStream(serveCtx)
 				if err != nil {
 					return
 				}
-				go p.handleIncomingStream(ctx, s, onConnect)
+				go p.handleIncomingStream(serveCtx, s, onConnect)
 			}
 		}()
 	})
-	return nil
+	return startErr
 }
 
 func (p *DirectQUICDataPlane) handleIncomingStream(ctx context.Context, s *quic.Stream, onConnect func(ctx context.Context, ch *directQUICChannel, req ConnectMessage) error) {
@@ -170,7 +262,7 @@ func (p *DirectQUICDataPlane) handleIncomingStream(ctx context.Context, s *quic.
 
 	ch := newDirectQUICChannel(p, uuid.Nil, s, p.log)
 	msg, err := ch.ReadMessage(acceptCtx)
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		_ = ch.Close()
 		return
 	}
@@ -191,7 +283,7 @@ func (p *DirectQUICDataPlane) handleIncomingStream(ctx context.Context, s *quic.
 	ch.setID(req.ChannelID)
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || ctx.Err() != nil {
 		p.mu.Unlock()
 		_ = ch.Close()
 		return
@@ -201,12 +293,22 @@ func (p *DirectQUICDataPlane) handleIncomingStream(ctx context.Context, s *quic.
 		_ = ch.Close()
 		return
 	}
+	if _, exists := p.opening[req.ChannelID]; exists {
+		p.mu.Unlock()
+		_ = ch.Close()
+		return
+	}
 	p.channels[req.ChannelID] = ch
 	p.mu.Unlock()
 
+	if ctx.Err() != nil {
+		p.removeChannel(req.ChannelID, ch)
+		_ = ch.Close()
+		return
+	}
 	if err := onConnect(ctx, ch, req); err != nil {
 		p.log.Debug().Err(err).Str("channel_id", req.ChannelID.String()).Msg("Direct QUIC channel handler error")
-		p.removeChannel(req.ChannelID)
+		p.removeChannel(req.ChannelID, ch)
 		_ = ch.Close()
 		return
 	}
@@ -245,6 +347,10 @@ func (c *directQUICChannel) setID(id uuid.UUID) {
 }
 
 func (c *directQUICChannel) Close() error {
+	return c.closeWithCode(0)
+}
+
+func (c *directQUICChannel) closeWithCode(code quic.StreamErrorCode) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -257,13 +363,13 @@ func (c *directQUICChannel) Close() error {
 	c.mu.Unlock()
 
 	if p != nil && id != uuid.Nil {
-		p.removeChannel(id)
+		p.removeChannel(id, c)
 	}
 	if s != nil {
 		_ = s.Close()
 		// Ensure both directions are unblocked.
-		s.CancelRead(0)
-		s.CancelWrite(0)
+		s.CancelRead(code)
+		s.CancelWrite(code)
 	}
 	return nil
 }
@@ -300,6 +406,10 @@ func (c *directQUICChannel) ReadMessage(ctx context.Context) (BaseMessage, error
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = c.s.SetReadDeadline(time.Now())
+	})
+	defer stopCancel()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.s.SetReadDeadline(deadline)
 	} else {

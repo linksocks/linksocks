@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,15 +40,30 @@ type WSConn struct {
 	// It defaults to the build's generation and is switched to the peer's
 	// generation once the first frame identifies it, so one relay process can
 	// answer V1 and V2 connections on their own generation.
-	protocolVersion atomic.Int32
+	protocolVersion  atomic.Int32
+	peerCapabilities atomic.Uint32
 
 	// All timestamps are unix-millis stored atomically.
 	pingSentMillis int64 // when the last ping was sent
 	lastPongMillis int64 // when the last pong arrived; zero means never
 	rttNS          int64 // last measured RTT in nanoseconds
 
+	pingMu        sync.Mutex
+	pingSequence  uint64
+	heartbeatID   string
+	heartbeatSent time.Time
+	probes        map[string]*latencyProbe
+
+	// Set once, before the server publishes the authenticated link.
+	serverPrincipal *serverChannelPrincipal
+
 	label    string
 	clientIP string
+}
+
+type latencyProbe struct {
+	sent   time.Time
+	result chan time.Duration
 }
 
 // SetProtocolVersion switches the generation stamped on outgoing frames.
@@ -58,6 +74,14 @@ func (c *WSConn) SetProtocolVersion(v byte) {
 // ProtocolVersion returns the generation stamped on outgoing frames.
 func (c *WSConn) ProtocolVersion() byte {
 	return byte(c.protocolVersion.Load())
+}
+
+func (c *WSConn) SetPeerCapabilities(capabilities uint32) {
+	c.peerCapabilities.Store(capabilities)
+}
+
+func (c *WSConn) PeerCapabilities() uint32 {
+	return c.peerCapabilities.Load()
 }
 
 // isStale reports whether the link has been silent long enough to be treated
@@ -130,20 +154,29 @@ func NewWSConn(conn *websocket.Conn, label string, logger zerolog.Logger) *WSCon
 	conn.SetReadLimit(MaxWebSocketMessageSize)
 	wsConn.armReadDeadline()
 
-	// Set pong handler to measure RTT
-	conn.SetPongHandler(func(string) error {
+	// Install the pong handler once, before the read loop starts.
+	conn.SetPongHandler(func(payload string) error {
 		now := time.Now()
-		atomic.StoreInt64(&wsConn.lastPongMillis, now.UnixMilli())
-		if sent := time.UnixMilli(atomic.LoadInt64(&wsConn.pingSentMillis)); !sent.IsZero() {
-			atomic.StoreInt64(&wsConn.rttNS, int64(now.Sub(sent)))
-
-			// Log the actual RTT when pong is received
-			logger.
-				Trace().
-				Int64("rtt_ms", now.Sub(sent).Milliseconds()).
-				Msg("WebSocket pong received, RTT measured")
+		wsConn.pingMu.Lock()
+		var sent time.Time
+		var probe *latencyProbe
+		if payload != "" && payload == wsConn.heartbeatID {
+			sent = wsConn.heartbeatSent
+			wsConn.heartbeatID = ""
+		} else if probe = wsConn.probes[payload]; probe != nil {
+			sent = probe.sent
+			delete(wsConn.probes, payload)
 		}
-
+		if !sent.IsZero() {
+			rtt := now.Sub(sent)
+			atomic.StoreInt64(&wsConn.lastPongMillis, now.UnixMilli())
+			atomic.StoreInt64(&wsConn.rttNS, int64(rtt))
+			if probe != nil {
+				probe.result <- rtt / 2
+			}
+			logger.Trace().Int64("rtt_ms", rtt.Milliseconds()).Msg("WebSocket pong received, RTT measured")
+		}
+		wsConn.pingMu.Unlock()
 		wsConn.armReadDeadline()
 		return nil
 	})
@@ -165,8 +198,41 @@ func (c *WSConn) TouchReadDeadline() {
 // Ping sends a WebSocket ping and records the send time so the pong handler
 // can measure the round-trip time.
 func (c *WSConn) Ping() error {
-	atomic.StoreInt64(&c.pingSentMillis, time.Now().UnixMilli())
-	return c.SyncWriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second))
+	_, err := c.sendPing(nil)
+	return err
+}
+
+func (c *WSConn) sendPing(probe *latencyProbe) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.pingMu.Lock()
+	c.pingSequence++
+	id := strconv.FormatUint(c.pingSequence, 10)
+	now := time.Now()
+	if probe == nil {
+		c.heartbeatID = id
+		c.heartbeatSent = now
+	} else {
+		if c.probes == nil {
+			c.probes = make(map[string]*latencyProbe)
+		}
+		probe.sent = now
+		c.probes[id] = probe
+	}
+	atomic.StoreInt64(&c.pingSentMillis, now.UnixMilli())
+	c.pingMu.Unlock()
+
+	if err := c.conn.WriteControl(websocket.PingMessage, []byte(id), now.Add(10*time.Second)); err != nil {
+		c.pingMu.Lock()
+		if c.heartbeatID == id {
+			c.heartbeatID = ""
+		}
+		delete(c.probes, id)
+		c.pingMu.Unlock()
+		return "", err
+	}
+	return id, nil
 }
 
 // KeepAlive pings the peer at a fixed interval until ctx is done or a ping
@@ -246,29 +312,23 @@ func (c *WSConn) SyncWriteControl(messageType int, data []byte, deadline time.Ti
 // round-trip time. Returns the one-way latency (RTT/2) or an error on
 // timeout or write failure.
 func (c *WSConn) MeasureLatency(timeout time.Duration) (time.Duration, error) {
-	pongReceived := make(chan struct{}, 1)
-	originalHandler := c.conn.PongHandler()
-
-	c.conn.SetPongHandler(func(appData string) error {
-		select {
-		case pongReceived <- struct{}{}:
-		default:
-		}
-		if originalHandler != nil {
-			return originalHandler(appData)
-		}
-		return nil
-	})
-	defer c.conn.SetPongHandler(originalHandler)
-
-	if err := c.Ping(); err != nil {
+	probe := &latencyProbe{result: make(chan time.Duration, 1)}
+	id, err := c.sendPing(probe)
+	if err != nil {
 		return 0, err
 	}
+	defer func() {
+		c.pingMu.Lock()
+		delete(c.probes, id)
+		c.pingMu.Unlock()
+	}()
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
-	case <-pongReceived:
-		return time.Duration(atomic.LoadInt64(&c.rttNS)) / 2, nil
-	case <-time.After(timeout):
+	case latency := <-probe.result:
+		return latency, nil
+	case <-timer.C:
 		return 0, errors.New("timeout waiting for pong")
 	}
 }

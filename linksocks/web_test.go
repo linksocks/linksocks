@@ -52,7 +52,7 @@ func TestRunWebChecksServerVersion(t *testing.T) {
 		{name: "old worker", version: 0x01, wantError: "required minimum"},
 		{name: "wrong major", version: 0x10, wantError: "unsupported protocol major"},
 		{name: "current worker", version: ProtocolVersion, wantRegister: true, wantError: "unsupported protocol major"},
-		{name: "newer minor", version: 0x05, wantRegister: true, wantError: "unsupported protocol major", wantWarning: true},
+		{name: "newer minor", version: 0x06, wantRegister: true, wantError: "unsupported protocol major", wantWarning: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

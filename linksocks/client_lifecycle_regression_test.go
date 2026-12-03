@@ -129,6 +129,74 @@ func TestClientCanceledContextReleasesLocalListener(t *testing.T) {
 	}, "local listener remains bound after client context cancellation")
 }
 
+func TestClientCloseUnblocksConnectorRequests(t *testing.T) {
+	for _, operation := range []string{"add", "remove"} {
+		t.Run(operation, func(t *testing.T) {
+			peer, ws := newLifecycleWebSocketPair(t)
+			relay := NewRelay(zerolog.Nop(), NewDefaultRelayOption())
+			client := &LinkSocksClient{
+				reverse:          true,
+				relay:            relay,
+				websockets:       []*WSConn{ws},
+				currentIndex:     -1,
+				connectorTokens:  make(map[string]struct{}),
+				connectorSecrets: make(map[string]struct{}),
+				connectorKeys:    make(map[string][]byte),
+				log:              zerolog.Nop(),
+			}
+			if operation == "remove" {
+				client.connectorTokens["connector"] = struct{}{}
+			}
+			defer client.Close()
+
+			done := make(chan error, 1)
+			go func() {
+				if operation == "add" {
+					_, err := client.AddConnector("connector")
+					done <- err
+					return
+				}
+				done <- client.RemoveConnector("connector")
+			}()
+
+			_ = peer.conn.SetReadDeadline(time.Now().Add(time.Second))
+			message, err := peer.ReadMessage()
+			if err != nil {
+				t.Fatalf("connector request was not sent: %v", err)
+			}
+			request, ok := message.(ConnectorMessage)
+			if !ok {
+				t.Fatalf("expected connector request, got %T", message)
+			}
+			queued, ok := relay.messageQueues.Load(request.ChannelID)
+			if !ok {
+				t.Fatal("connector response queue was not registered")
+			}
+			response := queued.(chan BaseMessage)
+
+			started := time.Now()
+			client.Close()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("connector request unexpectedly succeeded after close")
+				}
+				if time.Since(started) > 500*time.Millisecond {
+					t.Fatalf("connector request returned too slowly after close: %v", time.Since(started))
+				}
+			case <-time.After(200 * time.Millisecond):
+				response <- ConnectorResponseMessage{Success: false, Error: "test cleanup"}
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("connector request remained blocked after cleanup response")
+				}
+				t.Fatal("connector request remained blocked after client close")
+			}
+		})
+	}
+}
+
 func TestServerCanceledServeContextStopsHTTPListener(t *testing.T) {
 	reserved := reserveLifecyclePort(t)
 	port := reserved.Addr().(*net.TCPAddr).Port

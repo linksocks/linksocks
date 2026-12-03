@@ -203,8 +203,7 @@ func TestAccessControlResolveIsBounded(t *testing.T) {
 		t.Fatalf("NewAccessControl() error = %v", err)
 	}
 
-	previous := net.DefaultResolver
-	net.DefaultResolver = &net.Resolver{
+	resolver := &net.Resolver{
 		PreferGo: true,
 		// A resolver whose dial never completes, like a black-holed server.
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -212,10 +211,9 @@ func TestAccessControlResolveIsBounded(t *testing.T) {
 			return nil, ctx.Err()
 		},
 	}
-	t.Cleanup(func() { net.DefaultResolver = previous })
 
 	started := time.Now()
-	if ac.Allow("slow-blocked.example", 30005) {
+	if ac.allowWithResolver("slow-blocked.example", 30005, resolver) {
 		t.Fatal("Allow accepted a destination whose lookup never answers")
 	}
 	if elapsed := time.Since(started); elapsed > accessResolveTimeout+3*time.Second {

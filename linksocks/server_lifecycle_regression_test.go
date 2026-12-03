@@ -146,6 +146,12 @@ func TestConnectorDisconnectNotifiesProvider(t *testing.T) {
 	provider, providerPeer := newLifecycleWebSocketPair(t)
 	connectorID, channelID := uuid.New(), uuid.New()
 	const reverseToken = "reverse"
+	const connectorToken = "connector"
+	connector.serverPrincipal = &serverChannelPrincipal{token: connectorToken, role: directClientRoleConnector}
+	provider.serverPrincipal = &serverChannelPrincipal{token: reverseToken, role: directClientRoleReverse}
+	server.clients[connectorID] = connector
+	server.connectorTokens[connectorToken] = reverseToken
+	server.connCache.channelIDToConnectorToken[channelID] = connectorToken
 	server.connCache.channelIDToConnector[channelID] = connector
 	server.connCache.channelIDToClient[channelID] = provider
 

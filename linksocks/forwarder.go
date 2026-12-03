@@ -2,6 +2,7 @@ package linksocks
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -248,11 +249,7 @@ func (s *DynamicForwarder) ProcessReads(conn io.Reader) {
 		// reporting the terminal read error to the disconnect path.
 		if err != nil {
 			if flushBatch("read error") {
-				select {
-				case s.errChan <- err:
-				default:
-					s.log.Error().Err(err).Msg("Failed to send error to channel")
-				}
+				s.reportReadError(err)
 			}
 			return
 		}
@@ -336,13 +333,30 @@ func (s *DynamicForwarder) processReadsImmediate(conn io.Reader, buffer []byte) 
 			s.log.Trace().Int("size", n).Msg("Sent data to WebSocket (immediate mode)")
 		}
 		if readErr != nil {
-			select {
-			case s.errChan <- readErr:
-			default:
-				s.log.Error().Err(readErr).Msg("Failed to send error to channel")
+			s.reportReadError(readErr)
+			return
+		}
+	}
+}
+
+func (s *DynamicForwarder) reportReadError(readErr error) {
+	if errors.Is(readErr, io.EOF) && s.protocol == "tcp" {
+		if channel, ok := s.ws.(*logicalChannel); ok && channel.supportsTCPHalfClose() {
+			msg := DisconnectMessage{ChannelID: s.channelID, CloseWrite: true}
+			s.relay.logMessage(msg, "send", s.ws.Label())
+			if err := s.write(msg); err != nil {
+				s.sendReadError(err)
 			}
 			return
 		}
+	}
+	s.sendReadError(readErr)
+}
+func (s *DynamicForwarder) sendReadError(err error) {
+	select {
+	case s.errChan <- err:
+	default:
+		s.log.Error().Err(err).Msg("Failed to send error to channel")
 	}
 }
 

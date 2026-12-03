@@ -35,16 +35,22 @@ func loadIdentity(path string) (ed25519.PrivateKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if errors.Is(err, os.ErrExist) {
-			return loadIdentity(path)
-		}
+		file, err := os.CreateTemp(filepath.Dir(path), ".zone-key-*")
 		if err != nil {
 			return nil, err
 		}
+		defer os.Remove(file.Name())
+
 		_, writeErr := file.WriteString(hex.EncodeToString(key.Seed()) + "\n")
 		closeErr := file.Close()
 		if err := errors.Join(writeErr, closeErr); err != nil {
+			return nil, err
+		}
+
+		// Publish the completed file atomically without replacing an existing identity.
+		if err := os.Link(file.Name(), path); errors.Is(err, os.ErrExist) {
+			return loadIdentity(path)
+		} else if err != nil {
 			return nil, err
 		}
 		return key, nil

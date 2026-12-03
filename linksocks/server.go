@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,23 +46,23 @@ type LinkSocksServer struct {
 	transportGrace  time.Duration
 
 	// Client connections
-	clients map[uuid.UUID]*WSConn // Maps client ID to WebSocket connection
+	clients        map[uuid.UUID]*WSConn // Maps client ID to WebSocket connection
+	pendingClients map[*WSConn]*wsClientAuth
 
 	// Token management
-	forwardTokens     map[string]struct{}             // Set of valid forward proxy tokens
-	tokens            map[string]int                  // Maps reverse proxy tokens to ports
-	tokenClients      map[string][]clientInfo         // Maps tokens to their connected clients
-	tokenIndexes      map[string]int                  // Round-robin indexes for load balancing
-	tokenOptions      map[string]*ReverseTokenOptions // options per token
-	tokenAvailability map[string]chan struct{}        // Per-token provider availability notification channels
-	tokenWaiters      map[string]int                  // Connector requests currently waiting for a provider
-	connectorTokens   map[string]string               // Maps connector tokens to their reverse tokens
-	internalTokens    map[string][]string             // Maps original token to list of internal tokens
-	sha256TokenMap    map[string]string               // Maps SHA256 tokens to original tokens
+	forwardTokens   map[string]struct{}             // Set of valid forward proxy tokens
+	tokens          map[string]int                  // Maps reverse proxy tokens to ports
+	tokenClients    map[string][]clientInfo         // Maps tokens to their connected clients
+	tokenIndexes    map[string]int                  // Round-robin indexes for load balancing
+	tokenOptions    map[string]*ReverseTokenOptions // options per token
+	providerWaits   map[string]*providerWaitState
+	connectorTokens map[string]string               // Maps connector tokens to their reverse tokens
+	internalTokens  map[string]map[uuid.UUID]string // Provider token -> instance -> internal token
+	internalOwners  map[string]providerInstance
+	sha256TokenMap  map[string]string // Maps SHA256 tokens to original tokens
 
-	// Per-token access control (checked on the server before dialing/forwarding)
-	forwardTokenAC   map[string]*AccessControl // Forward token -> destination rules
-	connectorTokenAC map[string]*AccessControl // Connector token -> destination rules
+	// Per-token destination rules for connections dialed by this server.
+	forwardTokenAC map[string]*AccessControl
 
 	// Connector management
 	connCache *connectorCache
@@ -98,6 +99,19 @@ type LinkSocksServer struct {
 	// Start/ready guards (important for language bindings calling WaitReady repeatedly)
 	startOnce sync.Once
 	readyOnce sync.Once
+	failure   runFailure
+}
+
+type providerWaitState struct {
+	changed chan struct{}
+	waiters int
+}
+
+var errProviderRevoked = errors.New("provider token revoked or server closed")
+
+type providerInstance struct {
+	token string
+	id    uuid.UUID
 }
 
 type directClientRole string
@@ -280,6 +294,12 @@ func (o *ServerOption) WithConnectorWait(timeout time.Duration) *ServerOption {
 	return o
 }
 
+// WithPingInterval sets how often the server probes connected clients.
+func (o *ServerOption) WithPingInterval(interval time.Duration) *ServerOption {
+	o.PingInterval = interval
+	return o
+}
+
 // WithTransportGrace sets how long established channels survive a broken
 // WebSocket link before being torn down. Zero disables survival.
 func (o *ServerOption) WithTransportGrace(grace time.Duration) *ServerOption {
@@ -419,17 +439,17 @@ func NewLinkSocksServer(opt *ServerOption) *LinkSocksServer {
 		portPool:               opt.PortPool,
 		ready:                  make(chan struct{}),
 		clients:                make(map[uuid.UUID]*WSConn),
+		pendingClients:         make(map[*WSConn]*wsClientAuth),
+		failure:                newRunFailure(),
 		forwardTokens:          make(map[string]struct{}),
 		tokens:                 make(map[string]int),
 		tokenClients:           make(map[string][]clientInfo),
 		tokenIndexes:           make(map[string]int),
-		tokenAvailability:      make(map[string]chan struct{}),
-		tokenWaiters:           make(map[string]int),
+		providerWaits:          make(map[string]*providerWaitState),
 		connectorTokens:        make(map[string]string),
 		connCache:              newConnectorCache(),
 		tokenOptions:           make(map[string]*ReverseTokenOptions),
 		forwardTokenAC:         make(map[string]*AccessControl),
-		connectorTokenAC:       make(map[string]*AccessControl),
 		socksTasks:             make(map[int]*socksTask),
 		socksWaitClient:        opt.SocksWaitClient,
 		connectorWait:          opt.ConnectorWait,
@@ -438,7 +458,8 @@ func NewLinkSocksServer(opt *ServerOption) *LinkSocksServer {
 		socketManager:          NewSocketManager(opt.SocksHost, opt.Logger),
 		apiKey:                 opt.APIKey,
 		apiKeys:                apiKeys,
-		internalTokens:         make(map[string][]string),
+		internalTokens:         make(map[string]map[uuid.UUID]string),
+		internalOwners:         make(map[string]providerInstance),
 		sha256TokenMap:         make(map[string]string),
 		errors:                 make(chan error, 16),
 		directEnable:           opt.DirectEnable,
@@ -600,9 +621,9 @@ func (s *LinkSocksServer) forwardChannelControl(channelID uuid.UUID, source *WSC
 		target = client
 	} else if source == client {
 		target = connector
-	} else if connector != nil {
+	} else if source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleReverse {
 		target = connector
-	} else {
+	} else if source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleConnector {
 		target = client
 	}
 	s.connCache.mu.RUnlock()
@@ -611,7 +632,60 @@ func (s *LinkSocksServer) forwardChannelControl(channelID uuid.UUID, source *WSC
 	}
 	if err := target.WriteMessage(msg); err != nil {
 		s.log.Debug().Err(err).Str("channel_id", channelID.String()).Msg("Failed to forward channel control message")
+		if disconnect, ok := msg.(DisconnectMessage); ok && disconnect.CloseWrite {
+			if source == connector || (source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleConnector) {
+				s.bufferOrphanPayload(channelID, msg)
+			} else {
+				s.bufferConnectorReturn(channelID, msg)
+			}
+		}
 	}
+}
+
+func (s *LinkSocksServer) closeChannelForUnsupportedHalfClose(channelID uuid.UUID, source, target *WSConn) {
+	fullDisconnect := DisconnectMessage{ChannelID: channelID, Error: "peer does not support TCP half-close"}
+	if target != nil {
+		s.relay.logMessage(fullDisconnect, "send", target.Label())
+		_ = target.WriteMessage(fullDisconnect)
+	}
+	if source != nil {
+		s.relay.logMessage(fullDisconnect, "send", source.Label())
+		_ = source.WriteMessage(fullDisconnect)
+	}
+	s.cleanupConnectorChannel(channelID)
+	s.relay.disconnectChannel(channelID)
+}
+
+func (s *LinkSocksServer) handleHalfCloseFromClient(channelID uuid.UUID, source *WSConn, msg DisconnectMessage) {
+	s.connCache.mu.RLock()
+	target := s.connCache.channelIDToConnector[channelID]
+	s.connCache.mu.RUnlock()
+	if target == nil {
+		if source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleReverse {
+			s.bufferConnectorReturn(channelID, msg)
+			return
+		}
+		s.closeChannelForUnsupportedHalfClose(channelID, source, nil)
+		return
+	}
+	if target.PeerCapabilities()&CapabilityTCPHalfClose == 0 {
+		s.closeChannelForUnsupportedHalfClose(channelID, source, target)
+		return
+	}
+	s.forwardChannelControl(channelID, source, msg)
+}
+
+func (s *LinkSocksServer) handleHalfCloseFromConnector(channelID uuid.UUID, source *WSConn, msg DisconnectMessage) {
+	target := s.boundProviderFor(channelID)
+	if target == nil {
+		s.bufferOrphanPayload(channelID, msg)
+		return
+	}
+	if target.PeerCapabilities()&CapabilityTCPHalfClose == 0 {
+		s.closeChannelForUnsupportedHalfClose(channelID, source, target)
+		return
+	}
+	s.routeConnectorPayload(channelID, msg, source)
 }
 
 func (s *LinkSocksServer) bindChannelPeer(channelID uuid.UUID, source *WSConn, role directClientRole, token string) {
@@ -750,7 +824,7 @@ func (s *LinkSocksServer) bindDirectChannel(channelID, peerSessionID uuid.UUID, 
 }
 
 func (s *LinkSocksServer) reportError(err error) {
-	if err == nil {
+	if !s.failure.record(err) {
 		return
 	}
 	select {
@@ -798,6 +872,10 @@ func DefaultReverseTokenOptions() *ReverseTokenOptions {
 func (s *LinkSocksServer) tokenExists(token string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.tokenExistsLocked(token)
+}
+
+func (s *LinkSocksServer) tokenExistsLocked(token string) bool {
 
 	// Check if token exists as a forward token
 	if _, exists := s.forwardTokens[token]; exists {
@@ -822,15 +900,15 @@ func (s *LinkSocksServer) AddReverseToken(opts *ReverseTokenOptions) (*ReverseTo
 	if opts == nil {
 		opts = DefaultReverseTokenOptions()
 	}
+	options := *opts
+	opts = &options
+	if opts.AllowManageConnector && !opts.AccessControl.Empty() {
+		return nil, errors.New("provider tokens without a local proxy do not support access rules; configure dial access rules on the provider client")
+	}
 
 	// Reject "anonymous" as a token
 	if opts.Token == "anonymous" {
 		return nil, fmt.Errorf("'anonymous' is reserved and cannot be used as a token")
-	}
-
-	// If token is provided, check if it already exists
-	if opts.Token != "" && s.tokenExists(opts.Token) {
-		return nil, fmt.Errorf("token already exists")
 	}
 
 	s.mu.Lock()
@@ -840,6 +918,10 @@ func (s *LinkSocksServer) AddReverseToken(opts *ReverseTokenOptions) (*ReverseTo
 	token := opts.Token
 	if token == "" {
 		token = generateRandomToken(16)
+	}
+
+	if s.tokenExistsLocked(token) {
+		return nil, fmt.Errorf("token already exists")
 	}
 
 	// Generate SHA256 version of the token
@@ -858,36 +940,23 @@ func (s *LinkSocksServer) AddReverseToken(opts *ReverseTokenOptions) (*ReverseTo
 		}, nil
 	}
 
-	// Check if token already exists
-	if existingPort, exists := s.tokens[token]; exists {
-		return &ReverseTokenResult{
-			Token: token,
-			Port:  existingPort,
-		}, nil
+	if s.closed {
+		return nil, errors.New("server is closed")
 	}
-
 	if opts.Port < 0 || opts.Port > 65535 {
 		return nil, fmt.Errorf("invalid port: %d", opts.Port)
 	}
 	if s.portPool == nil {
 		return nil, errors.New("port pool is not configured")
 	}
-	assignedPort := s.portPool.Get(opts.Port)
-	if assignedPort == 0 {
-		return nil, fmt.Errorf("cannot allocate port: %d", opts.Port)
+	assignedPort, err := s.allocateReversePortLocked(token, opts.Port)
+	if err != nil {
+		return nil, err
 	}
 
-	// Store token information
 	s.sha256TokenMap[sha256Token] = token
 	s.tokens[token] = assignedPort
 	s.tokenOptions[token] = opts
-
-	// Start SOCKS server immediately if we're not waiting for clients
-	if s.wsServer != nil && !s.socksWaitClient {
-		if err := s.startSocksTaskLocked(context.Background(), token, assignedPort); err != nil {
-			s.log.Warn().Err(err).Int("port", assignedPort).Msg("SOCKS server error")
-		}
-	}
 
 	s.log.Info().Int("port", assignedPort).Msg("New reverse proxy token added")
 	s.log.Debug().Str("sha256Token", sha256Token).Msg("SHA256 for the token")
@@ -897,23 +966,56 @@ func (s *LinkSocksServer) AddReverseToken(opts *ReverseTokenOptions) (*ReverseTo
 	}, nil
 }
 
+// allocateReversePortLocked reserves a port and binds the eager listener before
+// publication. Temporarily hold failed candidates so automatic allocation
+// tries each available port at most once.
+func (s *LinkSocksServer) allocateReversePortLocked(token string, requested int) (int, error) {
+	var failed []int
+	defer func() {
+		for _, port := range failed {
+			s.portPool.Put(port)
+		}
+	}()
+	var lastErr error
+	for {
+		port := s.portPool.Get(requested)
+		if port == 0 {
+			if lastErr != nil {
+				return 0, fmt.Errorf("no available SOCKS listener port: %w", lastErr)
+			}
+			return 0, fmt.Errorf("cannot allocate port: %d", requested)
+		}
+		if s.wsServer == nil || s.socksWaitClient {
+			return port, nil
+		}
+		if err := s.startSocksTaskLocked(context.Background(), token, port); err != nil {
+			lastErr = fmt.Errorf("failed to start SOCKS listener on port %d: %w", port, err)
+			failed = append(failed, port)
+			if requested != 0 {
+				return 0, lastErr
+			}
+			continue
+		}
+		return port, nil
+	}
+}
+
 // AddForwardToken adds a new token for forward socks proxy
 func (s *LinkSocksServer) AddForwardToken(token string) (string, error) {
-	// Reject "anonymous" as a token
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addForwardTokenLocked(token)
+}
+
+func (s *LinkSocksServer) addForwardTokenLocked(token string) (string, error) {
 	if token == "anonymous" {
 		return "", fmt.Errorf("'anonymous' is reserved and cannot be used as a token")
 	}
-
-	// Check if token already exists
-	if token != "" && s.tokenExists(token) {
-		return "", fmt.Errorf("token already exists")
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if token == "" {
 		token = generateRandomToken(16)
+	}
+	if s.tokenExistsLocked(token) {
+		return "", fmt.Errorf("token already exists")
 	}
 
 	// Generate SHA256 version of the token
@@ -929,13 +1031,15 @@ func (s *LinkSocksServer) AddForwardToken(token string) (string, error) {
 
 // AddConnectorToken adds a new connector token that forwards requests to a reverse token
 func (s *LinkSocksServer) AddConnectorToken(connectorToken string, reverseToken string) (string, error) {
-	// Reject "anonymous" as a connector token
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addConnectorTokenLocked(connectorToken, reverseToken)
+}
+
+func (s *LinkSocksServer) addConnectorTokenLocked(connectorToken string, reverseToken string) (string, error) {
 	if connectorToken == "anonymous" {
 		return "", fmt.Errorf("'anonymous' is reserved and cannot be used as a connector token")
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	// Generate random token if not provided
 	if connectorToken == "" {
@@ -985,60 +1089,48 @@ func (s *LinkSocksServer) AddForwardTokenWithRules(token string, rules []AccessR
 	if err != nil {
 		return "", err
 	}
-	tok, err := s.AddForwardToken(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tok, err := s.addForwardTokenLocked(token)
 	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
 	s.forwardTokenAC[tok] = ac
-	s.mu.Unlock()
 	return tok, nil
 }
 
-// AddConnectorTokenWithRules adds a connector token restricted to the given
-// destinations. Rules are checked on the server before a request from this
-// connector is forwarded to a reverse provider.
+// AddConnectorTokenWithRules is retained for source compatibility.
+//
+// Deprecated: use AddConnectorToken and configure access rules on the
+// connector entry or provider dial side. Nonempty relay rules are rejected.
 func (s *LinkSocksServer) AddConnectorTokenWithRules(connectorToken string, reverseToken string, rules []AccessRule) (string, error) {
-	ac, err := NewAccessControl(rules)
-	if err != nil {
-		return "", err
+	if len(rules) != 0 {
+		return "", errors.New("connector tokens do not support access rules; configure access rules on the connector or provider client")
 	}
-	tok, err := s.AddConnectorToken(connectorToken, reverseToken)
-	if err != nil {
-		return "", err
-	}
-	s.mu.Lock()
-	s.connectorTokenAC[tok] = ac
-	s.mu.Unlock()
-	return tok, nil
+	return s.AddConnectorToken(connectorToken, reverseToken)
 }
 
 // RemoveToken removes a token and disconnects all its clients
 func (s *LinkSocksServer) RemoveToken(token string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.removeTokenLocked(token)
+}
 
+func (s *LinkSocksServer) removeTokenLocked(token string) bool {
 	s.removeTokenHashLocked(token)
+	s.revokePendingClientsLocked(token)
 
-	// Clean up any internal tokens first
-	if internalTokens, exists := s.internalTokens[token]; exists {
-		for _, internalToken := range internalTokens {
-			// Clean up internal token data
-			if clients, ok := s.tokenClients[internalToken]; ok {
-				for _, client := range clients {
-					client.Conn.Close()
-					delete(s.clients, client.ID)
-				}
-				delete(s.tokenClients, internalToken)
-			}
-			s.removeTokenHashLocked(internalToken)
-			delete(s.tokens, internalToken)
-			delete(s.tokenIndexes, internalToken)
-			delete(s.tokenOptions, internalToken)
-			delete(s.tokenAvailability, internalToken)
-			delete(s.tokenWaiters, internalToken)
+	for _, internal := range s.internalTokens[token] {
+		s.removeTokenLocked(internal)
+	}
+	delete(s.internalTokens, token)
+	if owner, exists := s.internalOwners[token]; exists {
+		delete(s.internalOwners, token)
+		delete(s.internalTokens[owner.token], owner.id)
+		if len(s.internalTokens[owner.token]) == 0 {
+			delete(s.internalTokens, owner.token)
 		}
-		delete(s.internalTokens, token)
 	}
 
 	// Handle connector proxy token
@@ -1066,7 +1158,6 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 
 		// Clean up token related data
 		delete(s.connectorTokens, token)
-		delete(s.connectorTokenAC, token)
 
 		s.log.Info().Str("token", token).Msg("Connector token removed")
 
@@ -1084,17 +1175,7 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 		// Remove all connector tokens using this reverse token
 		for connectorToken, rt := range s.connectorTokens {
 			if rt == token {
-				if clients, ok := s.tokenClients[connectorToken]; ok {
-					for _, client := range clients {
-						client.Conn.Close()
-						delete(s.clients, client.ID)
-					}
-					delete(s.tokenClients, connectorToken)
-				}
-				s.removeTokenHashLocked(connectorToken)
-				delete(s.connectorTokens, connectorToken)
-				delete(s.connectorTokenAC, connectorToken)
-				s.log.Info().Str("token", connectorToken).Msg("Connector token removed")
+				s.removeTokenLocked(connectorToken)
 			}
 		}
 
@@ -1111,11 +1192,10 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 		delete(s.tokens, token)
 		delete(s.tokenIndexes, token)
 		delete(s.tokenOptions, token)
-		delete(s.tokenAvailability, token)
-		delete(s.tokenWaiters, token)
+		s.revokeProviderWaitLocked(token)
 
 		s.stopSocksTaskLocked(port)
-		if port > 0 && s.portPool != nil {
+		if !s.closed && port > 0 && s.portPool != nil {
 			s.portPool.Put(port)
 		}
 
@@ -1145,6 +1225,27 @@ func (s *LinkSocksServer) RemoveToken(token string) bool {
 	}
 
 	return true
+}
+
+func (s *LinkSocksServer) revokePendingClientsLocked(token string) {
+	if token == "" {
+		return
+	}
+	revoked := map[string]bool{token: true}
+	for _, internal := range s.internalTokens[token] {
+		revoked[internal] = true
+	}
+	owner, isInternal := s.internalOwners[token]
+	for ws, auth := range s.pendingClients {
+		if auth == nil {
+			continue
+		}
+		if revoked[auth.token] || revoked[auth.internalToken] || revoked[auth.reverseToken] ||
+			(isInternal && auth.token == owner.token && auth.instance == owner.id) {
+			delete(s.pendingClients, ws)
+			_ = ws.Close()
+		}
+	}
 }
 
 func (s *LinkSocksServer) removeTokenHashLocked(token string) {
@@ -1249,7 +1350,7 @@ func (s *LinkSocksServer) Serve(ctx context.Context) error {
 
 	for _, token := range tokens {
 		if err := s.handlePendingToken(ctx, token); err != nil {
-			s.log.Error().Err(err).Str("token", token).Msg("Failed to handle pending token")
+			return fmt.Errorf("failed to start pending SOCKS listener: %w", err)
 		}
 	}
 
@@ -1271,50 +1372,42 @@ func (s *LinkSocksServer) Serve(ctx context.Context) error {
 
 // WaitReady starts the server and waits for the server to be ready with optional timeout
 func (s *LinkSocksServer) WaitReady(ctx context.Context, timeout time.Duration) error {
+	if err := s.failure.current(); err != nil {
+		return err
+	}
 	s.mu.RLock()
-	if s.closed {
-		s.mu.RUnlock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
 		return errors.New("server is closed")
 	}
-	s.mu.RUnlock()
 
-	// Start Serve only once; subsequent WaitReady calls just wait.
-	var serveCtx context.Context
 	s.startOnce.Do(func() {
-		serveCtx, s.cancelFunc = context.WithCancel(ctx)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			s.reportError(errors.New("server is closed"))
+			return
+		}
+		serveCtx, cancel := context.WithCancel(ctx)
+		s.cancelFunc = cancel
+		s.mu.Unlock()
 		go func() {
+			defer cancel()
 			defer func() {
 				if r := recover(); r != nil {
 					s.reportError(fmt.Errorf("panic in server Serve: %v", r))
 				}
 			}()
-			if err := s.Serve(serveCtx); err != nil {
-				s.reportError(err)
+			err := s.Serve(serveCtx)
+			if err == nil {
+				err = errors.New("server stopped")
 			}
+			s.reportError(err)
 		}()
 	})
 
-	if timeout > 0 {
-		select {
-		case <-s.ready:
-			return nil
-		case err := <-s.errors:
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(timeout):
-			return fmt.Errorf("timeout waiting for server to be ready")
-		}
-	}
-
-	select {
-	case <-s.ready:
-		return nil
-	case err := <-s.errors:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return s.failure.wait(ctx, timeout, s.ready, "timeout waiting for server to be ready")
 }
 
 // handleWebSocket handles WebSocket connection
@@ -1328,6 +1421,7 @@ type wsClientAuth struct {
 	isValidReverse   bool
 	isValidForward   bool
 	isValidConnector bool
+	instance         uuid.UUID
 	authMsg          AuthMessage
 }
 
@@ -1341,6 +1435,14 @@ func (s *LinkSocksServer) handleWebSocket(ctx context.Context, ws *websocket.Con
 	// V2-stamped frames.
 	wsConn.SetProtocolVersion(ProtocolVersionV1)
 	wsConn.SetClientIPFromRequest(r) // Extract and set client IP
+	defer wsConn.Close()
+	defer func() {
+		s.mu.Lock()
+		delete(s.pendingClients, wsConn)
+		s.mu.Unlock()
+	}()
+	stopClose := context.AfterFunc(ctx, func() { _ = wsConn.Close() })
+	defer stopClose()
 
 	auth, ok := s.authenticateWebSocketClient(wsConn, r)
 	if !ok {
@@ -1417,70 +1519,50 @@ func (s *LinkSocksServer) handleWebSocket(ctx context.Context, ws *websocket.Con
 // assigns the client ID and internal token. On failure an error auth
 // response is written and ok is false.
 func (s *LinkSocksServer) authenticateWebSocketClient(wsConn *WSConn, r *http.Request) (*wsClientAuth, bool) {
-	auth := &wsClientAuth{}
+	auth := &wsClientAuth{clientID: uuid.New()}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = wsConn.Close()
+		return nil, false
+	}
+	s.pendingClients[wsConn] = nil
+	s.mu.Unlock()
 
 	reject := func(reason string) (*wsClientAuth, bool) {
+		s.mu.Lock()
+		delete(s.pendingClients, wsConn)
+		s.mu.Unlock()
 		authResponse := AuthResponseMessage{Success: false, Error: reason}
 		s.relay.logMessage(authResponse, "send", wsConn.Label())
-		wsConn.WriteMessage(authResponse)
+		_ = wsConn.WriteMessage(authResponse)
 		return nil, false
 	}
 
-	// Check if using URL query parameters for authentication
 	query := r.URL.Query()
-	if tokenParam := query.Get("token"); tokenParam != "" {
-		// The query path never carries a frame, so the generation must be
-		// advertised explicitly; absent means legacy.
+	tokenParam := query.Get("token")
+	if tokenParam != "" {
 		if v := query.Get("version"); v != "" {
 			if parsed, perr := ParseProtocolVersionParam(v); perr == nil {
 				wsConn.SetProtocolVersion(parsed)
 			}
 		}
-		s.log.Debug().Str("token_hash", tokenParam).Msg("Client is using token from URL query")
-		if len(tokenParam) != 64 { // SHA256 hash is 64 characters
+		if rawCapabilities := query.Get("capabilities"); rawCapabilities != "" {
+			if parsed, perr := strconv.ParseUint(rawCapabilities, 10, 32); perr == nil {
+				auth.authMsg.Capabilities = uint32(parsed)
+			}
+		}
+		if len(tokenParam) != 64 {
 			return reject("invalid token format")
 		}
-		s.mu.RLock()
-		originalToken, exists := s.sha256TokenMap[tokenParam]
-		if exists {
-			auth.token = originalToken
-			auth.isValidReverse = s.tokens[auth.token] != 0
-			_, hasForwardToken := s.forwardTokens[auth.token]
-			auth.isValidForward = hasForwardToken
-			tmpToken, isConnectorToken := s.connectorTokens[auth.token]
-			auth.reverseToken = tmpToken
-			auth.isValidConnector = isConnectorToken && s.tokens[tmpToken] != 0
-
-			// Check reverse parameter
-			if reverseStr := query.Get("reverse"); reverseStr != "" {
-				isReverse := reverseStr == "true" || reverseStr == "1"
-				if isReverse && !auth.isValidReverse {
-					auth.isValidReverse = false
-					auth.isValidForward = false
-					auth.isValidConnector = false
-				} else if !isReverse && !auth.isValidForward && !auth.isValidConnector {
-					auth.isValidReverse = false
-					auth.isValidForward = false
-					auth.isValidConnector = false
-				}
-			}
-
-			auth.isUrlAuth = true
-		}
-		s.mu.RUnlock()
-		if !exists || (!auth.isValidReverse && !auth.isValidForward && !auth.isValidConnector) {
-			return reject("invalid token")
-		}
+		auth.isUrlAuth = true
 	} else {
-		// Traditional authentication for requests without query parameters
 		msg, peerVersion, err := wsConn.ReadMessageWithVersion()
 		if err != nil {
 			s.log.Debug().Err(err).Msg("Failed to read auth message")
 			return reject("invalid auth message: " + err.Error())
 		}
-		// Answer this connection in the generation it speaks.
 		wsConn.SetProtocolVersion(peerVersion)
-
 		if !protocolMinorIsCurrent(peerVersion) {
 			knownMinor, _ := protocolKnownMinorForMajor(protocolMajor(peerVersion))
 			s.log.Warn().
@@ -1488,7 +1570,6 @@ func (s *LinkSocksServer) authenticateWebSocketClient(wsConn *WSConn, r *http.Re
 				Uint8("server_minor_version", knownMinor).
 				Msg("Minor protocol version mismatch detected; connection allowed but features may differ")
 		}
-
 		s.relay.logMessage(msg, "recv", wsConn.Label())
 		authMsg, ok := msg.(AuthMessage)
 		if !ok {
@@ -1496,58 +1577,71 @@ func (s *LinkSocksServer) authenticateWebSocketClient(wsConn *WSConn, r *http.Re
 		}
 		auth.authMsg = authMsg
 		auth.token = authMsg.Token
-		s.mu.RLock()
-		auth.isValidReverse = authMsg.Reverse && s.tokens[auth.token] != 0
-		_, hasForwardToken := s.forwardTokens[auth.token]
-		auth.isValidForward = !authMsg.Reverse && hasForwardToken
-		tmpToken, isConnectorToken := s.connectorTokens[auth.token]
-		auth.reverseToken = tmpToken
-		auth.isValidConnector = isConnectorToken && !authMsg.Reverse && s.tokens[tmpToken] != 0
-		s.mu.RUnlock()
+	}
 
-		if !auth.isValidReverse && !auth.isValidForward && !auth.isValidConnector {
+	wsConn.SetPeerCapabilities(auth.authMsg.Capabilities)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return reject("server is closed")
+	}
+	if auth.isUrlAuth {
+		var exists bool
+		auth.token, exists = s.sha256TokenMap[tokenParam]
+		if !exists {
+			s.mu.Unlock()
 			return reject("invalid token")
 		}
 	}
-
-	auth.clientID = uuid.New()
-
-	// Protocol V2 hides destinations from the relay, so token-bound rules
-	// that the relay enforced while forwarding a connector's connect can no
-	// longer be applied. Refuse the connection loudly instead of dropping
-	// enforcement silently; the operator can move the rules onto the
-	// provider client (dial access control) or use protocol V1.
-	if protocolMajor(wsConn.ProtocolVersion()) == protocolMajor(ProtocolVersionV2) && auth.isValidConnector {
-		s.mu.RLock()
-		connAC := s.connectorTokenAC[auth.token]
-		s.mu.RUnlock()
-		if connAC != nil && !connAC.Empty() {
-			return reject("connector token has server-side access rules that protocol v2 cannot enforce; configure rules on the provider client or connect with protocol v1")
-		}
+	if _, internal := s.internalOwners[auth.token]; internal {
+		s.mu.Unlock()
+		return reject("invalid token")
 	}
-
-	s.mu.Lock()
-	// For reverse tokens with AllowManageConnector, generate a unique internal token
-	if auth.isValidReverse {
-		opts, exists := s.tokenOptions[auth.token]
-		if exists && opts.AllowManageConnector {
-			if auth.isUrlAuth {
-				auth.internalToken = uuid.New().String()
+	auth.isValidReverse = s.tokens[auth.token] != 0
+	_, auth.isValidForward = s.forwardTokens[auth.token]
+	reverseToken, isConnector := s.connectorTokens[auth.token]
+	auth.reverseToken = reverseToken
+	auth.isValidConnector = isConnector && s.tokens[reverseToken] != 0
+	if auth.isUrlAuth {
+		if reverseStr := query.Get("reverse"); reverseStr != "" {
+			isReverse := reverseStr == "true" || reverseStr == "1"
+			if isReverse {
+				auth.isValidForward = false
+				auth.isValidConnector = false
 			} else {
-				auth.internalToken = auth.authMsg.Instance.String()
+				auth.isValidReverse = false
 			}
-			s.tokenIndexes[auth.internalToken] = 0
-			s.tokenOptions[auth.internalToken] = opts
-			s.tokens[auth.internalToken] = -1
-			s.internalTokens[auth.token] = append(s.internalTokens[auth.token], auth.internalToken)
-		} else {
-			auth.internalToken = auth.token
 		}
+	} else if auth.authMsg.Reverse {
+		auth.isValidForward = false
+		auth.isValidConnector = false
 	} else {
-		auth.internalToken = auth.token
+		auth.isValidReverse = false
 	}
-	s.mu.Unlock()
+	if !auth.isValidReverse && !auth.isValidForward && !auth.isValidConnector {
+		s.mu.Unlock()
+		return reject("invalid token")
+	}
 
+	auth.internalToken = auth.token
+	if auth.isValidReverse {
+		if opts := s.tokenOptions[auth.token]; opts != nil && opts.AllowManageConnector {
+			auth.instance = auth.authMsg.Instance
+			if auth.isUrlAuth {
+				auth.instance, _ = uuid.Parse(query.Get("instance"))
+			}
+			if auth.instance == uuid.Nil {
+				auth.instance = uuid.New()
+			}
+			if internal := s.internalTokens[auth.token][auth.instance]; internal != "" {
+				auth.internalToken = internal
+			}
+		}
+	}
+	// Publish the validated identity atomically with the token lookup.
+	s.pendingClients[wsConn] = auth
+	s.mu.Unlock()
 	return auth, true
 }
 
@@ -1565,20 +1659,56 @@ func (s *LinkSocksServer) startReverseSocksServer(ctx context.Context, token str
 	}
 }
 
-// registerWebSocketClient sends the success auth response, publishes the
-// connection in the registries and sends the welcome messages. It reports
-// false when the auth response could not be written.
+// registerWebSocketClient publishes the connection only after the auth response
+// is sent. A revocation or shutdown during the write invalidates the pending
+// registration without holding the server mutex across network I/O.
 func (s *LinkSocksServer) registerWebSocketClient(auth *wsClientAuth, wsConn *WSConn) bool {
-	authResponse := AuthResponseMessage{Success: true}
+	s.mu.RLock()
+	valid := !s.closed && s.pendingClients[wsConn] == auth
+	s.mu.RUnlock()
+	if !valid {
+		_ = wsConn.Close()
+		return false
+	}
+
+	authResponse := AuthResponseMessage{Success: true, Capabilities: negotiateCapabilities(auth.authMsg.Capabilities)}
 	s.relay.logMessage(authResponse, "send", wsConn.Label())
 	if err := wsConn.WriteMessage(authResponse); err != nil {
+		s.mu.Lock()
+		delete(s.pendingClients, wsConn)
+		s.mu.Unlock()
 		s.log.Debug().Err(err).Msg("Failed to send auth response")
 		return false
 	}
 
-	// Publish the connection as available only after the auth response is
-	// written, so pending connects can never overtake it on the wire.
 	s.mu.Lock()
+	if s.closed || s.pendingClients[wsConn] != auth {
+		s.mu.Unlock()
+		_ = wsConn.Close()
+		return false
+	}
+	delete(s.pendingClients, wsConn)
+	if auth.isValidReverse && auth.instance != uuid.Nil {
+		instances := s.internalTokens[auth.token]
+		if instances == nil {
+			instances = make(map[uuid.UUID]string)
+			s.internalTokens[auth.token] = instances
+		}
+		internal := instances[auth.instance]
+		if internal == "" {
+			for {
+				internal = uuid.New().String()
+				if !s.tokenExistsLocked(internal) {
+					break
+				}
+			}
+			instances[auth.instance] = internal
+			s.internalOwners[internal] = providerInstance{token: auth.token, id: auth.instance}
+			s.tokenOptions[internal] = s.tokenOptions[auth.token]
+			s.tokens[internal] = -1
+		}
+		auth.internalToken = internal
+	}
 	if _, exists := s.tokenClients[auth.internalToken]; !exists {
 		s.tokenClients[auth.internalToken] = make([]clientInfo, 0)
 	}
@@ -1593,6 +1723,7 @@ func (s *LinkSocksServer) registerWebSocketClient(auth *wsClientAuth, wsConn *WS
 		role = directClientRoleConnector
 		metaReverseToken = auth.reverseToken
 	}
+	wsConn.serverPrincipal = &serverChannelPrincipal{token: auth.internalToken, role: role}
 	s.clientMeta[auth.clientID] = &directClientMeta{
 		InternalToken:    auth.internalToken,
 		ReverseToken:     metaReverseToken,
@@ -1777,6 +1908,9 @@ func (s *LinkSocksServer) handleCommonDispatcherMessage(msg BaseMessage, ws *WSC
 // messageDispatcher handles WebSocket message distribution
 func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, clientID uuid.UUID) error {
 	return s.dispatchMessages(ctx, ws, func(msg BaseMessage) {
+		if !s.authorizeChannelMessage(ws, clientID, msg) {
+			return
+		}
 		if s.handleCommonDispatcherMessage(msg, ws, clientID) {
 			return
 		}
@@ -1881,48 +2015,29 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 			if meta := s.clientMeta[clientID]; meta != nil {
 				fwdAC = s.forwardTokenAC[meta.InternalToken]
 			}
-			_, isForwardClient := s.clients[clientID]
+			isForwardClient := s.clients[clientID] == ws && ws.serverPrincipal.role == directClientRoleForward
 			s.mu.RUnlock()
 			if isForwardClient && s.relay.secure != nil {
-				var check func(ConnectMessage) error
-				if fwdAC != nil && !fwdAC.Empty() {
-					check = func(cm ConnectMessage) error {
-						if !fwdAC.Allow(cm.Address, cm.Port) {
-							return fmt.Errorf("destination blocked by access control")
-						}
-						return nil
-					}
-				}
-				s.relay.secure.acceptChannel(ws, m, check)
+				s.relay.secure.acceptChannel(ws, m, fwdAC)
 			}
 
 		case ConnectMessage:
-			var isForwardClient bool
 			s.mu.RLock()
-			_, isForwardClient = s.clients[clientID]
+			isForwardClient := s.clients[clientID] == ws && ws.serverPrincipal.role == directClientRoleForward
+			var fwdAC *AccessControl
+			if meta := s.clientMeta[clientID]; meta != nil {
+				fwdAC = s.forwardTokenAC[meta.InternalToken]
+			}
 			s.mu.RUnlock()
 
 			if isForwardClient {
-				// Enforce per-token forward access control before dialing
-				s.mu.RLock()
-				var fwdAC *AccessControl
-				if meta := s.clientMeta[clientID]; meta != nil {
-					fwdAC = s.forwardTokenAC[meta.InternalToken]
-				}
-				s.mu.RUnlock()
-				if fwdAC != nil && !fwdAC.Empty() && !fwdAC.Allow(m.Address, m.Port) {
-					s.log.Warn().Str("address", m.Address).Int("port", m.Port).Msg("Forward connect blocked by token access control")
-					s.rejectConnectRequest(ws, m, "destination blocked by access control")
-					return
-				}
 
 				// Create buffered channel with larger capacity SYNCHRONOUSLY
 				// This prevents race condition where DataMessage arrives before queue creation.
 				// On resume the existing queue is reused so the channel's
 				// forwarding loop keeps draining the same buffer.
-				if _, exists := s.relay.messageQueues.Load(m.ChannelID); !exists {
-					msgChan := make(chan BaseMessage, 1000)
-					s.relay.messageQueues.Store(m.ChannelID, msgChan)
+				if !m.Resume {
+					s.relay.messageQueues.LoadOrStore(m.ChannelID, make(chan BaseMessage, 1000))
 				}
 			}
 
@@ -1935,6 +2050,7 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 					if s.transportGrace > 0 {
 						hctx = context.Background()
 					}
+					hctx = withDialAccessControl(hctx, fwdAC)
 					go func() {
 						if err := s.relay.HandleNetworkConnection(hctx, ws, m); err != nil {
 							if m.Resume && !errors.Is(err, context.Canceled) {
@@ -1995,6 +2111,20 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 			}(m)
 
 		case DisconnectMessage:
+			if m.CloseWrite {
+				if s.relay.secure != nil && s.relay.secure.deliverControl(m.ChannelID, m) {
+					return
+				}
+				if _, hasLocalQueue := s.relay.messageQueues.Load(m.ChannelID); hasLocalQueue {
+					if !s.relay.deliverChannelControl(m.ChannelID, m) {
+						s.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver TCP half-close to local channel")
+						s.relay.disconnectChannel(m.ChannelID)
+					}
+					return
+				}
+				s.handleHalfCloseFromClient(m.ChannelID, ws, m)
+				return
+			}
 			go s.disconnectChannel(m.ChannelID, ws, m)
 
 		case ConnectorMessage:
@@ -2003,62 +2133,39 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 	})
 }
 
-// New helper method to handle connector messages
 func (s *LinkSocksServer) handleConnectorMessage(m ConnectorMessage, ws *WSConn, clientID uuid.UUID) {
-	// Check permissions
-	s.mu.RLock()
+	response := ConnectorResponseMessage{ChannelID: m.ChannelID}
+	s.mu.Lock()
+	meta := s.clientMeta[clientID]
 	var token string
-	var hasPermission bool
-	for t, clients := range s.tokenClients {
-		for _, client := range clients {
-			if client.ID == clientID {
-				token = t
-				if opts, exists := s.tokenOptions[t]; exists {
-					hasPermission = opts.AllowManageConnector
-				}
-				break
-			}
-		}
-		if token != "" {
-			break
-		}
+	if !s.closed && s.clients[clientID] == ws && meta != nil && meta.Role == directClientRoleReverse {
+		token = meta.InternalToken
 	}
-	s.mu.RUnlock()
-
-	// Prepare response
-	response := ConnectorResponseMessage{
-		ChannelID: m.ChannelID,
-	}
-
-	if !hasPermission {
-		response.Success = false
+	opts := s.tokenOptions[token]
+	if token == "" || opts == nil || !opts.AllowManageConnector || s.tokens[token] == 0 {
 		response.Error = "Unauthorized connector management attempt"
-		s.log.Warn().Str("client_id", clientID.String()).Msg("Unauthorized connector management attempt")
 	} else {
 		switch m.Operation {
 		case "add":
-			newToken, err := s.AddConnectorToken(m.ConnectorToken, token)
+			newToken, err := s.addConnectorTokenLocked(m.ConnectorToken, token)
 			if err != nil {
-				response.Success = false
 				response.Error = err.Error()
 			} else {
 				response.Success = true
 				response.ConnectorToken = newToken
 			}
 		case "remove":
-			if removed := s.RemoveToken(m.ConnectorToken); !removed {
-				response.Success = false
-				response.Error = "Failed to remove connector token"
+			if owner, exists := s.connectorTokens[m.ConnectorToken]; !exists || owner != token {
+				response.Error = "Unauthorized connector management attempt"
 			} else {
-				response.Success = true
+				response.Success = s.removeTokenLocked(m.ConnectorToken)
 			}
 		default:
-			response.Success = false
 			response.Error = fmt.Sprintf("Unknown connector operation: %s", m.Operation)
 		}
 	}
+	s.mu.Unlock()
 
-	// Send response asynchronously
 	s.relay.logMessage(response, "send", ws.Label())
 	if err := ws.WriteMessage(response); err != nil {
 		s.log.Warn().Err(err).Msg("Failed to send connector response")
@@ -2068,6 +2175,9 @@ func (s *LinkSocksServer) handleConnectorMessage(m ConnectorMessage, ws *WSConn,
 // connectorMessageDispatcher handles WebSocket message distribution for connector tokens
 func (s *LinkSocksServer) connectorMessageDispatcher(ctx context.Context, ws *WSConn, reverseToken string, clientID uuid.UUID) error {
 	return s.dispatchMessages(ctx, ws, func(msg BaseMessage) {
+		if !s.authorizeChannelMessage(ws, clientID, msg) {
+			return
+		}
 		if s.handleCommonDispatcherMessage(msg, ws, clientID) {
 			return
 		}
@@ -2085,14 +2195,14 @@ func (s *LinkSocksServer) connectorMessageDispatcher(ctx context.Context, ws *WS
 			// goroutine. Reserve the buffer synchronously so no data is
 			// dropped while the mapping is unpublished.
 			s.reserveOrphanQueue(m.ChannelID)
-			s.startConnectorPump(m, ws, reverseToken, clientID, ctx)
+			s.startConnectorPump(m, ws, reverseToken, ctx)
 
 		case ChannelOpenMessage:
 			// Protocol V2 channel request: the destination stays sealed, so
 			// the relay only reserves the buffer and binds a matching
 			// provider before routing ciphertext.
 			s.reserveOrphanQueue(m.ChannelID)
-			s.startConnectorPumpV2(m, ws, reverseToken, clientID, ctx)
+			s.startConnectorPumpV2(m, ws, reverseToken, ctx)
 
 		case DataMessage:
 			s.routeConnectorData(m, ws)
@@ -2101,6 +2211,10 @@ func (s *LinkSocksServer) connectorMessageDispatcher(ctx context.Context, ws *WS
 			s.routeConnectorSealed(m, ws)
 
 		case DisconnectMessage:
+			if m.CloseWrite {
+				s.handleHalfCloseFromConnector(m.ChannelID, ws, m)
+				return
+			}
 			go func(m DisconnectMessage) {
 				s.forwardChannelControl(m.ChannelID, ws, m)
 				s.cleanupConnectorChannel(m.ChannelID)
@@ -2443,10 +2557,29 @@ func (s *LinkSocksServer) getNextWebSocketForVersion(token string, major byte) (
 // notifyTokenAvailabilityLocked wakes all requests waiting for a provider of
 // token. Caller must hold s.mu.
 func (s *LinkSocksServer) notifyTokenAvailabilityLocked(token string) {
-	if ch, ok := s.tokenAvailability[token]; ok && ch != nil {
-		close(ch)
+	if state := s.providerWaits[token]; state != nil {
+		close(state.changed)
+		state.changed = make(chan struct{})
 	}
-	s.tokenAvailability[token] = make(chan struct{})
+}
+
+func (s *LinkSocksServer) revokeProviderWaitLocked(token string) {
+	if state := s.providerWaits[token]; state != nil {
+		delete(s.providerWaits, token)
+		close(state.changed)
+	}
+}
+
+func (s *LinkSocksServer) providerWaitStateLocked(token string) (*providerWaitState, error) {
+	if _, exists := s.tokens[token]; s.closed || !exists {
+		return nil, errProviderRevoked
+	}
+	state := s.providerWaits[token]
+	if state == nil {
+		state = &providerWaitState{changed: make(chan struct{})}
+		s.providerWaits[token] = state
+	}
+	return state, nil
 }
 
 // connectorPumpSpec describes the bind request one connector pump drives.
@@ -2456,10 +2589,6 @@ type connectorPumpSpec struct {
 	// and rebind: the plaintext Connect for V1, ChannelOpen for V2 (whose
 	// destination travels sealed between the peers).
 	bindMessage func(resume bool) BaseMessage
-	// checkAccess enforces relay-side destination ACLs where the address is
-	// visible (V1). V2 hides addresses from the relay, so it is nil and the
-	// dialing client enforces its own rules instead.
-	checkAccess func() (bool, string)
 }
 
 // startConnectorPump runs the per-channel forwarder pump: it binds the
@@ -2468,7 +2597,7 @@ type connectorPumpSpec struct {
 // its own context so it survives connector/provider link drops within the
 // transport grace window; channel cleanup (cleanupConnectorChannel) closes
 // the queue, which ends the pump.
-func (s *LinkSocksServer) startConnectorPump(m ConnectMessage, ws *WSConn, reverseToken string, clientID uuid.UUID, connCtx context.Context) {
+func (s *LinkSocksServer) startConnectorPump(m ConnectMessage, ws *WSConn, reverseToken string, connCtx context.Context) {
 	spec := connectorPumpSpec{
 		channelID: m.ChannelID,
 		bindMessage: func(resume bool) BaseMessage {
@@ -2476,26 +2605,13 @@ func (s *LinkSocksServer) startConnectorPump(m ConnectMessage, ws *WSConn, rever
 			req.Resume = resume
 			return req
 		},
-		checkAccess: func() (bool, string) {
-			s.mu.RLock()
-			var connAC *AccessControl
-			if meta := s.clientMeta[clientID]; meta != nil {
-				connAC = s.connectorTokenAC[meta.InternalToken]
-			}
-			s.mu.RUnlock()
-			if connAC != nil && !connAC.Empty() && !connAC.Allow(m.Address, m.Port) {
-				s.log.Warn().Str("address", m.Address).Int("port", m.Port).Msg("Connector connect blocked by token access control")
-				return false, "destination blocked by access control"
-			}
-			return true, ""
-		},
 	}
 	s.startConnectorPumpSpec(spec, m.Resume, ws, reverseToken, connCtx)
 }
 
 // startConnectorPumpV2 drives the same pump for a protocol V2 channel: the
 // provider binds through ChannelOpen and every payload is opaque ciphertext.
-func (s *LinkSocksServer) startConnectorPumpV2(m ChannelOpenMessage, ws *WSConn, reverseToken string, clientID uuid.UUID, connCtx context.Context) {
+func (s *LinkSocksServer) startConnectorPumpV2(m ChannelOpenMessage, ws *WSConn, reverseToken string, connCtx context.Context) {
 	spec := connectorPumpSpec{
 		channelID: m.ChannelID,
 		bindMessage: func(resume bool) BaseMessage {
@@ -2512,6 +2628,10 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 		// A resume on a reconnected connector link must not start a second
 		// pump over the same queue; rebind the mapping only.
 		s.connCache.mu.Lock()
+		if connectorToken == "" || s.connCache.channelIDToConnectorToken[m] != connectorToken || s.connCache.orphanQueues[m] == nil {
+			s.connCache.mu.Unlock()
+			return
+		}
 		if s.connCache.pumpActive[m] {
 			if initialResume {
 				s.connCache.channelIDToConnector[m] = ws
@@ -2534,15 +2654,6 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 			delete(s.connCache.pumpActive, m)
 			s.connCache.mu.Unlock()
 		}()
-
-		// Enforce per-connector access control before forwarding to a provider
-		// (V1 only; V2 destinations are sealed).
-		if spec.checkAccess != nil {
-			if ok, reason := spec.checkAccess(); !ok {
-				s.rejectConnectRequest(ws, ConnectMessage{ChannelID: m}, reason)
-				return
-			}
-		}
 
 		pumpCtx := connCtx
 		if s.transportGrace > 0 {
@@ -2580,7 +2691,7 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 					var err error
 					w, err = s.waitForNextWebSocket(pumpCtx, reverseToken, s.connectorWait, protocolMajor(ws.ProtocolVersion()))
 					if err != nil {
-						if pumpCtx.Err() != nil || !s.pumpQueueAlive(m) {
+						if errors.Is(err, errProviderRevoked) || pumpCtx.Err() != nil || !s.pumpQueueAlive(m) {
 							return
 						}
 						if !boundBefore {
@@ -2612,6 +2723,10 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 			// claimed via rebindConnectorChannels; the pump only publishes
 			// the mapping when it owns it (missing or still the same link).
 			s.connCache.mu.Lock()
+			if s.connCache.channelIDToConnectorToken[m] != connectorToken {
+				s.connCache.mu.Unlock()
+				return
+			}
 			if cur := s.connCache.channelIDToConnector[m]; cur == nil || cur == ws {
 				s.connCache.channelIDToConnector[m] = ws
 			}
@@ -2903,6 +3018,7 @@ func (s *LinkSocksServer) expireOrphanData(channelID uuid.UUID) {
 	}
 	delete(s.connCache.orphanQueues, channelID)
 	close(od.queue)
+	s.removeConnectorChannelIndexLocked(channelID)
 	s.connCache.mu.Unlock()
 	s.log.Warn().Str("channel_id", channelID.String()).Msg("Dropped buffered data for channel that never connected")
 }
@@ -2915,20 +3031,7 @@ func (s *LinkSocksServer) cleanupConnectorChannel(channelID uuid.UUID) {
 	s.connCache.mu.Lock()
 	delete(s.connCache.channelIDToClient, channelID)
 	delete(s.connCache.channelIDToConnector, channelID)
-	delete(s.connCache.channelIDToConnectorToken, channelID)
-	for token, ids := range s.connCache.tokenCache {
-		filtered := ids[:0]
-		for _, id := range ids {
-			if id != channelID {
-				filtered = append(filtered, id)
-			}
-		}
-		if len(filtered) == 0 {
-			delete(s.connCache.tokenCache, token)
-		} else if len(filtered) != len(ids) {
-			s.connCache.tokenCache[token] = filtered
-		}
-	}
+	s.removeConnectorChannelIndexLocked(channelID)
 	if od, ok := s.connCache.orphanQueues[channelID]; ok {
 		// Closing the queue is safe: buffered sends hold the cache lock, so
 		// a concurrent sender cannot write to a closed channel.
@@ -2948,6 +3051,23 @@ func (s *LinkSocksServer) cleanupConnectorChannel(channelID uuid.UUID) {
 	s.connCache.mu.Unlock()
 }
 
+func (s *LinkSocksServer) removeConnectorChannelIndexLocked(channelID uuid.UUID) {
+	delete(s.connCache.channelIDToConnectorToken, channelID)
+	for token, ids := range s.connCache.tokenCache {
+		filtered := ids[:0]
+		for _, id := range ids {
+			if id != channelID {
+				filtered = append(filtered, id)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(s.connCache.tokenCache, token)
+		} else if len(filtered) != len(ids) {
+			s.connCache.tokenCache[token] = filtered
+		}
+	}
+}
+
 // boundProviderFor returns the provider a channel reported through
 // ChannelBind — for a V2 direct channel, the machine holding its dialed
 // upstream connection — or nil when the mapping is absent or stale.
@@ -2964,53 +3084,45 @@ func (s *LinkSocksServer) boundProviderFor(channelID uuid.UUID) *WSConn {
 // waitForNextWebSocket waits for a provider of the given token whose protocol
 // generation matches the given major (0 matches any generation).
 func (s *LinkSocksServer) waitForNextWebSocket(ctx context.Context, token string, timeout time.Duration, major byte) (*WSConn, error) {
-	if timeout <= 0 {
-		return s.getNextWebSocketForVersion(token, major)
-	}
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
 	s.mu.Lock()
-	s.tokenWaiters[token]++
-	changed := s.tokenAvailability[token]
-	if changed == nil {
-		changed = make(chan struct{})
-		s.tokenAvailability[token] = changed
+	state, err := s.providerWaitStateLocked(token)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
 	}
+	if timeout <= 0 {
+		ws, err := s.getNextWebSocketLocked(token, major)
+		s.mu.Unlock()
+		return ws, err
+	}
+	state.waiters++
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		s.tokenWaiters[token]--
-		if s.tokenWaiters[token] <= 0 {
-			delete(s.tokenWaiters, token)
-		}
+		state.waiters--
 		s.mu.Unlock()
 	}()
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for {
-		// Check availability and subscribe under the same lock so a provider
-		// published in between cannot be missed.
 		s.mu.Lock()
-		ws, err := s.getNextWebSocketLocked(token, major)
-		changed = s.tokenAvailability[token]
-		if changed == nil {
-			changed = make(chan struct{})
-			s.tokenAvailability[token] = changed
+		if s.closed || s.providerWaits[token] != state {
+			s.mu.Unlock()
+			return nil, errProviderRevoked
 		}
+		ws, err := s.getNextWebSocketLocked(token, major)
+		changed := state.changed
 		s.mu.Unlock()
-
 		if err == nil {
 			return ws, nil
 		}
-
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-timer.C:
 			return nil, err
 		case <-changed:
-			// A provider appeared; re-check.
 		}
 	}
 }
@@ -3020,59 +3132,51 @@ func (s *LinkSocksServer) waitForNextWebSocket(ctx context.Context, token string
 func (s *LinkSocksServer) GetConnectorWaitCount(token string) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.tokenWaiters[token]
+	if state := s.providerWaits[token]; state != nil {
+		return state.waiters
+	}
+	return 0
 }
 
 // waitForClients waits for clients to be available for the given token
-func (s *LinkSocksServer) waitForClients(token string, addr net.Addr) error {
+func (s *LinkSocksServer) waitForClients(ctx context.Context, token string, addr net.Addr) error {
 	s.mu.Lock()
-	clients, ok := s.tokenClients[token]
-	hasValidClients := ok && len(clients) > 0
-	changed := s.tokenAvailability[token]
-	if changed == nil {
-		changed = make(chan struct{})
-		s.tokenAvailability[token] = changed
-	}
+	state, err := s.providerWaitStateLocked(token)
 	s.mu.Unlock()
-
-	// If clients are already available, return immediately
-	if hasValidClients {
-		return nil
+	if err != nil {
+		return err
 	}
-
-	// Wait up to 10 seconds for clients to connect if needed
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
-
 	for {
+		s.mu.RLock()
+		if s.closed || s.providerWaits[token] != state {
+			s.mu.RUnlock()
+			return errProviderRevoked
+		}
+		available := len(s.tokenClients[token]) > 0
+		changed := state.changed
+		s.mu.RUnlock()
+		if available {
+			return nil
+		}
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-timer.C:
 			s.log.Debug().Str("addr", addr.String()).Msg("No valid clients after timeout")
 			return fmt.Errorf("no valid clients after timeout")
 		case <-changed:
-			// Provider availability changed; re-check.
-		}
-
-		s.mu.Lock()
-		clients, ok = s.tokenClients[token]
-		hasValidClients = ok && len(clients) > 0
-		changed = s.tokenAvailability[token]
-		if changed == nil {
-			changed = make(chan struct{})
-			s.tokenAvailability[token] = changed
-		}
-		s.mu.Unlock()
-
-		if hasValidClients {
-			return nil
 		}
 	}
 }
 
 // handleSocksRequest handles incoming SOCKS5 connection
 func (s *LinkSocksServer) handleSocksRequest(ctx context.Context, socksConn net.Conn, addr net.Addr, token string) error {
+	stopClose := context.AfterFunc(ctx, func() { _ = socksConn.Close() })
+	defer stopClose()
 	// Wait for clients to be available
-	if err := s.waitForClients(token, addr); err != nil {
+	if err := s.waitForClients(ctx, token, addr); err != nil {
 		return s.relay.RefuseLocalProxyRequest(socksConn, 3)
 	}
 	// Get WebSocket connection using round-robin with basic liveness check (ping)
@@ -3246,6 +3350,13 @@ func (s *LinkSocksServer) Close() {
 		return
 	}
 	s.closed = true
+	for token := range s.providerWaits {
+		s.revokeProviderWaitLocked(token)
+	}
+	for ws := range s.pendingClients {
+		_ = ws.Close()
+		delete(s.pendingClients, ws)
+	}
 
 	// Cancel main worker as early as possible to stop background goroutines.
 	if s.cancelFunc != nil {
@@ -3308,9 +3419,16 @@ func (s *LinkSocksServer) Close() {
 		s.wsServer = nil
 	}
 
-	// Close socket manager if it exists
+	// Close listeners before releasing their port reservations.
 	if s.socketManager != nil {
 		s.socketManager.Close()
+	}
+	if s.portPool != nil {
+		for _, port := range s.tokens {
+			if port > 0 {
+				s.portPool.Put(port)
+			}
+		}
 	}
 
 	s.log.Info().Msg("Server stopped")

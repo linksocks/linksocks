@@ -201,6 +201,10 @@ const accessResolveTimeout = 3 * time.Second
 // resolved and must match one of the allowed ranges; unresolvable domains are
 // rejected.
 func (a *AccessControl) Allow(host string, port int) bool {
+	return a.allowWithResolver(host, port, net.DefaultResolver)
+}
+
+func (a *AccessControl) allowWithResolver(host string, port int, resolver *net.Resolver) bool {
 	if a.Empty() {
 		return true
 	}
@@ -210,7 +214,7 @@ func (a *AccessControl) Allow(host string, port int) bool {
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), accessResolveTimeout)
 		defer cancel()
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		resolved, err := resolver.LookupIPAddr(ctx, host)
 		if err != nil {
 			return false
 		}
@@ -264,5 +268,19 @@ func withAccessControl(ctx context.Context, ac *AccessControl) context.Context {
 
 func accessControlFromContext(ctx context.Context) *AccessControl {
 	ac, _ := ctx.Value(accessControlContextKey{}).(*AccessControl)
+	return ac
+}
+
+type dialAccessControlContextKey struct{}
+
+func withDialAccessControl(ctx context.Context, ac *AccessControl) context.Context {
+	if ac.Empty() {
+		return ctx
+	}
+	return context.WithValue(ctx, dialAccessControlContextKey{}, ac)
+}
+
+func dialAccessControlFromContext(ctx context.Context) *AccessControl {
+	ac, _ := ctx.Value(dialAccessControlContextKey{}).(*AccessControl)
 	return ac
 }

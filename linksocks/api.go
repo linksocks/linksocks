@@ -39,7 +39,7 @@ type TokenRequest struct {
 	Password             string       `json:"password"`      // Optional: SOCKS auth password
 	ReverseToken         string       `json:"reverse_token"` // Optional: reverse token for connector token
 	AllowManageConnector bool         `json:"allow_manage_connector"`
-	Rules                []AccessRule `json:"rules"` // Optional: destination allow entries for reverse token
+	Rules                []AccessRule `json:"rules"` // Optional: destination allow entries for a local entry or dial endpoint
 }
 
 // TokenResponse represents the response for token operations
@@ -179,6 +179,14 @@ func (h *APIHandler) handleToken(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "reverse":
+			if req.AllowManageConnector && len(req.Rules) != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(TokenResponse{
+					Success: false,
+					Error:   "provider tokens without a local proxy do not support access rules; configure dial access rules on the provider client",
+				})
+				return
+			}
 			opts := &ReverseTokenOptions{
 				Token:                req.Token,
 				Port:                 req.Port,
@@ -220,7 +228,15 @@ func (h *APIHandler) handleToken(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			token, err := h.server.AddConnectorTokenWithRules(req.Token, req.ReverseToken, req.Rules)
+			if len(req.Rules) != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(TokenResponse{
+					Success: false,
+					Error:   "connector tokens do not support access rules; configure access rules on the connector or provider client",
+				})
+				return
+			}
+			token, err := h.server.AddConnectorToken(req.Token, req.ReverseToken)
 			if err != nil {
 				json.NewEncoder(w).Encode(TokenResponse{
 					Success: false,

@@ -272,7 +272,10 @@ type DirectQUICManager struct {
 
 	sessionID  uuid.UUID
 	sessionKey []byte
+	ctx        context.Context
+	cancel     context.CancelFunc
 
+	connectMu           sync.Mutex
 	mu                  sync.Mutex
 	active              *quic.Conn
 	closed              bool
@@ -302,11 +305,14 @@ func NewDirectQUICManagerWithHandshakeTimeout(conn net.PacketConn, sessionID uui
 		return nil, err
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	return &DirectQUICManager{
 		log:        logger,
 		packetConn: conn,
 		sessionID:  sessionID,
 		sessionKey: append([]byte(nil), sessionKey...),
+		ctx:        ctx,
+		cancel:     cancel,
 		serverTLS:  serverTLS,
 		clientTLS:  newDirectQUICClientTLSConfig(),
 		quicConf: &quic.Config{
@@ -318,6 +324,11 @@ func NewDirectQUICManagerWithHandshakeTimeout(conn net.PacketConn, sessionID uui
 }
 
 func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCandidate, preferAccept bool) (*quic.Conn, error) {
+	m.connectMu.Lock()
+	defer m.connectMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -328,6 +339,10 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 		m.mu.Unlock()
 		return c, nil
 	}
+	if m.ctx == nil {
+		m.ctx, m.cancel = context.WithCancel(context.Background())
+	}
+	managerCtx := m.ctx
 	m.mu.Unlock()
 
 	if m.sessionID == uuid.Nil {
@@ -335,6 +350,19 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 	}
 	if len(m.sessionKey) == 0 {
 		return nil, errors.New("direct quic: empty session_key")
+	}
+
+	ctxConn, cancel := context.WithCancel(ctx)
+	stopManagerCancel := context.AfterFunc(managerCtx, cancel)
+	defer func() {
+		stopManagerCancel()
+		cancel()
+	}()
+	connectError := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("direct quic: manager closed")
 	}
 
 	tr := &quic.Transport{Conn: m.packetConn}
@@ -345,12 +373,15 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 	}
 
 	m.mu.Lock()
+	if m.closed || ctxConn.Err() != nil {
+		m.mu.Unlock()
+		_ = ln.Close()
+		_ = tr.Close()
+		return nil, connectError()
+	}
 	m.transport = tr
 	m.listener = ln
 	m.mu.Unlock()
-
-	ctxConn, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	var (
 		connMu       sync.Mutex
@@ -362,9 +393,28 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 		acceptedDone = make(chan struct{})
 	)
 
+	closePendingConnections := func() {
+		connMu.Lock()
+		dialed := dialedConn
+		accepted := acceptedConn
+		dialedConn = nil
+		acceptedConn = nil
+		connMu.Unlock()
+		if dialed != nil {
+			_ = dialed.CloseWithError(0, "manager closed")
+		}
+		if accepted != nil && accepted != dialed {
+			_ = accepted.CloseWithError(0, "manager closed")
+		}
+	}
+
 	trackDialed := func(c *quic.Conn) {
 		connMu.Lock()
 		defer connMu.Unlock()
+		if ctxConn.Err() != nil {
+			_ = c.CloseWithError(0, "manager closed")
+			return
+		}
 		if dialedConn != nil {
 			_ = c.CloseWithError(0, "duplicate")
 			return
@@ -376,6 +426,10 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 	trackAccepted := func(c *quic.Conn) {
 		connMu.Lock()
 		defer connMu.Unlock()
+		if ctxConn.Err() != nil {
+			_ = c.CloseWithError(0, "manager closed")
+			return
+		}
 		if acceptedConn != nil {
 			_ = c.CloseWithError(0, "duplicate")
 			return
@@ -383,7 +437,6 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 		acceptedConn = c
 		acceptedOnce.Do(func() { close(acceptedDone) })
 	}
-
 	go func() {
 		for {
 			c, err := ln.Accept(ctxConn)
@@ -436,29 +489,24 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 		select {
 		case <-acceptedDone:
 			m.mu.Lock()
+			if m.closed || ctxConn.Err() != nil {
+				m.mu.Unlock()
+				closePendingConnections()
+				m.Close()
+				return nil, connectError()
+			}
 			m.active = acceptedConn
 			m.mu.Unlock()
 			_ = ln.Close()
 			return acceptedConn, nil
-		case <-ctx.Done():
+		case <-ctxConn.Done():
+			closePendingConnections()
 			m.Close()
-			return nil, ctx.Err()
+			return nil, connectError()
 		}
 	}
 
-	// Both directions may race. Use preferAccept to pick a deterministic
-	// winner so that both peers agree on the same QUIC connection:
-	//
-	//   preferAccept == false  →  prefer dialed  (I am the "client")
-	//   preferAccept == true   →  prefer accepted (I am the "server")
-	//
-	// Callers set this based on session-id ordering so that exactly one
-	// direction is preferred by both sides.
-
-	selectConnection := func(c *quic.Conn, isAccepted bool) *quic.Conn {
-		// Closing the selected connection unblocks this waiter so it can
-		// retire; in-flight dials are cancelled by the caller's deferred
-		// cancel and fail on their own.
+	selectConnection := func(c *quic.Conn, isAccepted bool) (*quic.Conn, error) {
 		done := make(chan struct{})
 		go func() {
 			if isAccepted {
@@ -489,58 +537,64 @@ func (m *DirectQUICManager) Connect(ctx context.Context, candidates []DirectCand
 		}()
 
 		m.mu.Lock()
+		if m.closed || ctxConn.Err() != nil {
+			m.mu.Unlock()
+			_ = c.CloseWithError(0, "manager closed")
+			close(done)
+			closePendingConnections()
+			return nil, connectError()
+		}
 		m.active = c
 		m.mu.Unlock()
 		_ = ln.Close()
 		close(done)
-		return c
+		return c, nil
 	}
 
 	if preferAccept {
-		// We want the accepted (server) connection.
 		select {
 		case <-acceptedDone:
-			return selectConnection(acceptedConn, true), nil
+			return selectConnection(acceptedConn, true)
 		case <-dialedDone:
-			// Got dialed first. Wait briefly for the preferred accepted connection.
 			select {
 			case <-acceptedDone:
 				_ = dialedConn.CloseWithError(0, "superseded")
-				return selectConnection(acceptedConn, true), nil
+				return selectConnection(acceptedConn, true)
 			case <-time.After(500 * time.Millisecond):
-				return selectConnection(dialedConn, false), nil
-			case <-ctx.Done():
+				return selectConnection(dialedConn, false)
+			case <-ctxConn.Done():
+				closePendingConnections()
 				m.Close()
-				return nil, ctx.Err()
+				return nil, connectError()
 			}
-		case <-ctx.Done():
+		case <-ctxConn.Done():
+			closePendingConnections()
 			m.Close()
-			return nil, ctx.Err()
+			return nil, connectError()
 		}
 	}
 
-	// We want the dialed (client) connection.
 	select {
 	case <-dialedDone:
-		return selectConnection(dialedConn, false), nil
+		return selectConnection(dialedConn, false)
 	case <-acceptedDone:
-		// Got accepted first. Wait briefly for the preferred dialed connection.
 		select {
 		case <-dialedDone:
 			_ = acceptedConn.CloseWithError(0, "superseded")
-			return selectConnection(dialedConn, false), nil
+			return selectConnection(dialedConn, false)
 		case <-time.After(500 * time.Millisecond):
-			return selectConnection(acceptedConn, true), nil
-		case <-ctx.Done():
+			return selectConnection(acceptedConn, true)
+		case <-ctxConn.Done():
+			closePendingConnections()
 			m.Close()
-			return nil, ctx.Err()
+			return nil, connectError()
 		}
-	case <-ctx.Done():
+	case <-ctxConn.Done():
+		closePendingConnections()
 		m.Close()
-		return nil, ctx.Err()
+		return nil, connectError()
 	}
 }
-
 func (m *DirectQUICManager) Active() *quic.Conn {
 	m.mu.Lock()
 	c := m.active
@@ -564,12 +618,16 @@ func (m *DirectQUICManager) Close() error {
 		return nil
 	}
 	m.closed = true
+	cancel := m.cancel
 	ln := m.listener
 	tr := m.transport
 	c := m.active
 	release := m.releasePacketReader
 	m.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	if release != nil {
 		defer release()
 	}

@@ -204,6 +204,43 @@ func TestAPIKeyNoKeyRules(t *testing.T) {
 	}
 }
 
+func TestRelayTokensRejectDestinationRules(t *testing.T) {
+	url, srv := newTestAPIServer(t, "primary", nil)
+	if _, err := srv.AddReverseToken(&ReverseTokenOptions{Token: "provider", AllowManageConnector: true}); err != nil {
+		t.Fatal(err)
+	}
+	rules := []AccessRule{{Addrs: []string{"127.0.0.1"}, Ports: []PortSpec{SinglePort(80)}}}
+	if _, err := srv.AddConnectorTokenWithRules("connector", "provider", rules); err == nil {
+		t.Fatal("legacy connector rule API accepted a relay destination rule")
+	}
+	if srv.tokenExists("connector") {
+		t.Fatal("rejected connector token was created")
+	}
+	for _, req := range []TokenRequest{
+		{Type: "connector", Token: "connector", ReverseToken: "provider", Rules: rules},
+		{Type: "reverse", Token: "managed-provider", AllowManageConnector: true, Rules: rules},
+	} {
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, response := apiRequest(t, http.MethodPost, url+"/api/token", "primary", body)
+		if code != http.StatusBadRequest {
+			t.Fatalf("relay token with rules: %d %s", code, response)
+		}
+		if srv.tokenExists(req.Token) {
+			t.Fatalf("rejected relay token %q was created", req.Token)
+		}
+	}
+	if _, err := srv.AddConnectorTokenWithRules("connector", "provider", nil); err != nil {
+		t.Fatal(err)
+	}
+	code, body := apiRequest(t, http.MethodPost, url+"/api/token", "primary", []byte(`{"type":"connector","token":"api-connector","reverse_token":"provider"}`))
+	if code != http.StatusOK || !srv.tokenExists("api-connector") {
+		t.Fatalf("ordinary connector registration failed: %d %s", code, body)
+	}
+}
+
 // TestAPIKeyAuth verifies that additional keys authenticate successfully and
 // unknown keys are rejected.
 func TestAPIKeyAuth(t *testing.T) {

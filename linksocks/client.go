@@ -163,6 +163,7 @@ type LinkSocksClient struct {
 	directPeerSelected          bool
 	directRemoteCandidates      []DirectCandidate
 	directRemoteProtocolVersion byte
+	directRemoteCapabilities    uint32
 	remoteProtocolVersion       byte
 	// directPeerSealed records that the peer announced its signaling key and
 	// expects the candidate/rendezvous exchange sealed.
@@ -233,15 +234,16 @@ type LinkSocksClient struct {
 	directQUICBadUntil time.Time
 	directQUICBadCount int
 
-	websockets       []*WSConn // Multiple WebSocket connections
-	currentIndex     int       // Current WebSocket index for round-robin
-	socksListener    net.Listener
-	reconnect        bool
-	reconnectDelay   time.Duration
-	retryAuthFailure bool
-	threads          int // Number of concurrent WebSocket connections
-	connectorTokens  map[string]struct{}
-	connectorSecrets map[string]struct{}
+	websockets        []*WSConn // Multiple WebSocket connections
+	currentIndex      int       // Current WebSocket index for round-robin
+	socksListener     net.Listener
+	reconnect         bool
+	reconnectDelay    time.Duration
+	retryAuthFailure  bool
+	threads           int // Number of concurrent WebSocket connections
+	connectorManageMu sync.Mutex
+	connectorTokens   map[string]struct{}
+	connectorSecrets  map[string]struct{}
 
 	// Connector-token secret state. connectorTokenID is the relay-visible
 	// handle derived from the secret; connectorPSK is the end-to-end key;
@@ -257,6 +259,7 @@ type LinkSocksClient struct {
 
 	cancelFunc context.CancelFunc
 	startOnce  sync.Once
+	failure    runFailure
 
 	batchLogger *batchLogger
 }
@@ -289,7 +292,19 @@ func (c *LinkSocksClient) IsDirectQUICActive() bool {
 // ForceCloseDirectQUIC closes and clears the current direct QUIC dataplane (if any).
 // Intended for tests and controlled fault injection.
 func (c *LinkSocksClient) ForceCloseDirectQUIC() {
+	c.closeDirectQUIC(nil, false)
+}
+
+func (c *LinkSocksClient) forceCloseDirectQUICIfCurrent(expected *DirectQUICManager) bool {
+	return c.closeDirectQUIC(expected, true)
+}
+
+func (c *LinkSocksClient) closeDirectQUIC(expected *DirectQUICManager, requireCurrent bool) bool {
 	c.directQUICMu.Lock()
+	if requireCurrent && c.directQUICManager != expected {
+		c.directQUICMu.Unlock()
+		return false
+	}
 	pl := c.directQUICPlane
 	mgr := c.directQUICManager
 	c.directQUICPlane = nil
@@ -304,6 +319,7 @@ func (c *LinkSocksClient) ForceCloseDirectQUIC() {
 		_ = mgr.Close()
 	}
 	c.quicNotify()
+	return true
 }
 
 // directQUICPeerSession returns the peer client session of the current direct
@@ -396,6 +412,31 @@ func (c *LinkSocksClient) DisconnectedChan() <-chan struct{} {
 	ch := c.Disconnected
 	c.connectionMu.Unlock()
 	return ch
+}
+
+// IsServerConnected reports whether at least one authenticated relay link is active.
+func (c *LinkSocksClient) IsServerConnected() bool {
+	c.connectionMu.Lock()
+	defer c.connectionMu.Unlock()
+	return c.IsConnected
+}
+
+// GetSocksPort reports the local proxy port, or -1 when no port is available.
+func (c *LinkSocksClient) GetSocksPort() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.reverse || c.closed {
+		return -1
+	}
+	if c.socksListener != nil {
+		if addr, ok := c.socksListener.Addr().(*net.TCPAddr); ok {
+			return addr.Port
+		}
+	}
+	if c.socksPort > 0 {
+		return c.socksPort
+	}
+	return -1
 }
 
 // GetServerToken returns the token assigned by the server after
@@ -952,6 +993,7 @@ func NewLinkSocksClient(token string, opt *ClientOption) *LinkSocksClient {
 		reconnectDelay:   opt.ReconnectDelay,
 		retryAuthFailure: opt.RetryAuthFailure,
 		errors:           make(chan error, 16),
+		failure:          newRunFailure(),
 		Connected:        make(chan struct{}),
 		Disconnected:     disconnected,
 		IsConnected:      false,
@@ -1091,6 +1133,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 		generation := c.directPeerGeneration
 		probing := c.directProbing
 		remoteProtocolVersion := c.directRemoteProtocolVersion
+		remoteCapabilities := c.directRemoteCapabilities
 		pairSet := c.directPairSessionSet
 		pairSession := c.directPairSessionID
 		pairRemoteSession := c.directPairRemoteSessionID
@@ -1108,7 +1151,9 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 		c.directQUICMu.Unlock()
 
 		if mgr != nil && mgr.Active() == nil {
-			c.ForceCloseDirectQUIC()
+			if !c.forceCloseDirectQUICIfCurrent(mgr) {
+				continue
+			}
 			plane = nil
 			mgr = nil
 		}
@@ -1212,7 +1257,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 		conn, err := mgr.Connect(connectCtx, dialCandidates, preferAccept)
 		cancelConnect()
 		c.directMu.Lock()
-		stale = c.directPeerGeneration != generation
+		stale = c.directPeerGeneration != generation || ctx.Err() != nil
 		c.directMu.Unlock()
 		if stale {
 			_ = mgr.Close()
@@ -1242,9 +1287,15 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			continue
 		}
 
+		if ctx.Err() != nil {
+			_ = plane.Close()
+			_ = mgr.Close()
+			return
+		}
+
 		// Start accept loop to handle inbound QUIC streams.
 		// This must run on both sides, because either peer can initiate streams.
-		_ = plane.Serve(ctx, func(ctx context.Context, ch *directQUICChannel, req ConnectMessage) error {
+		_ = plane.Serve(ctx, func(streamCtx context.Context, ch *directQUICChannel, req ConnectMessage) error {
 			w := newDirectQUICBoundWriter(c, plane, ch, "direct-quic")
 			// The bind must name the peer behind the running plane, not the
 			// live remote-session field (see directQUICPeerSession).
@@ -1253,20 +1304,27 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			// a transiently zero version can never let this channel slip onto
 			// the plaintext relay writer.
 			w.latchSealedResume(remoteProtocolVersion)
+			w.latchPeerCapabilities(remoteCapabilities)
 			if req.Resume {
+
 				if channel, ok := c.relay.logicalChannel(req.ChannelID); ok {
 					if err := channel.switchToDirect(w); err != nil {
 						return err
 					}
-					go c.directQUICChannelReadLoop(ctx, ch)
+					go c.directQUICChannelReadLoop(streamCtx, ch)
 					return nil
 				}
 				return fmt.Errorf("resume requested for unknown channel %s", req.ChannelID)
 			}
 
-			msgChan := make(chan BaseMessage, 1000)
-			c.relay.messageQueues.Store(req.ChannelID, msgChan)
-			channel := c.relay.registerLogicalChannel(req.ChannelID, req.Protocol, w, newClientRelayWriter(c), channelPathDirect)
+			channel, created := c.relay.registerLogicalChannelIfAbsent(req.ChannelID, req.Protocol, w, newClientRelayWriter(c), channelPathDirect)
+			if !created {
+				response := ConnectResponseMessage{Success: false, Error: "channel already exists", ChannelID: req.ChannelID}
+				if err := ch.WriteMessage(response); err != nil {
+					return err
+				}
+				return fmt.Errorf("direct channel %s already exists", req.ChannelID)
+			}
 			channel.setRequest(req)
 			channel.enableMigration(protocolUsesPlaintextMigration(remoteProtocolVersion) ||
 				protocolUsesSealedResume(remoteProtocolVersion, req.Protocol))
@@ -1281,7 +1339,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 						Msg("Failed to report direct channel binding to the relay")
 				}
 			}()
-			go c.directQUICChannelReadLoop(ctx, ch)
+			go c.directQUICChannelReadLoop(streamCtx, ch)
 			go func() {
 				if err := c.relay.HandleNetworkConnection(ctx, w, req); err != nil && !errors.Is(err, context.Canceled) {
 					c.log.Debug().Err(err).Msg("Error handling direct QUIC network connection")
@@ -1292,15 +1350,27 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 
 		quicBackoff = c.reconnectDelay
 		c.directMu.Lock()
-		if c.directPeerGeneration != generation {
+		generationChanged := c.directPeerGeneration != generation
+		cancelled := ctx.Err() != nil
+		if generationChanged || cancelled {
 			c.directMu.Unlock()
 			_ = plane.Close()
 			_ = mgr.Close()
+			if cancelled {
+				return
+			}
 			continue
+		}
+		c.directQUICMu.Lock()
+		if ctx.Err() != nil {
+			c.directQUICMu.Unlock()
+			c.directMu.Unlock()
+			_ = plane.Close()
+			_ = mgr.Close()
+			return
 		}
 		c.directReadBackoff = 0
 		c.directReady = true
-		c.directQUICMu.Lock()
 		c.directQUICManager = mgr
 		c.directQUICPlane = plane
 		c.directQUICPeerSessionID = pairRemoteSession
@@ -1318,12 +1388,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			case <-conn.Context().Done():
 			}
 
-			c.directQUICMu.Lock()
-			stillCurrent := c.directQUICManager == expected
-			c.directQUICMu.Unlock()
-			if stillCurrent {
-				c.ForceCloseDirectQUIC()
-			}
+			c.forceCloseDirectQUICIfCurrent(expected)
 		}(mgr)
 
 		select {
@@ -1479,6 +1544,7 @@ func (c *LinkSocksClient) sendDirectHello(peerSession uuid.UUID) {
 		SessionID:       c.directLocalSessionID,
 		PublicKey:       append([]byte(nil), c.directLocalPublicKey...),
 		ProtocolVersion: c.protocolVersion,
+		Capabilities:    SupportedCapabilities,
 		Sealed:          true,
 	}
 	if !c.reverse && c.connectorTokenID != "" {
@@ -1508,6 +1574,7 @@ func (c *LinkSocksClient) sendDirectCandidates() {
 		Discoveries:     []string{c.directDiscoveryLabel},
 		PublicKey:       append([]byte(nil), c.directLocalPublicKey...),
 		ProtocolVersion: c.protocolVersion,
+		Capabilities:    SupportedCapabilities,
 	}
 	if !c.reverse && c.connectorTokenID != "" {
 		msg.TokenID = c.connectorTokenID
@@ -1605,6 +1672,7 @@ func (c *LinkSocksClient) handleDirectCapabilities(m DirectCapabilitiesMessage) 
 		c.directRemoteCandidates = append([]DirectCandidate(nil), m.Candidates...)
 	}
 	c.directRemoteProtocolVersion = m.ProtocolVersion
+	c.directRemoteCapabilities = m.Capabilities
 	if len(m.PublicKey) > 0 {
 		c.directRemotePublicKey = append([]byte(nil), m.PublicKey...)
 	}
@@ -1647,7 +1715,7 @@ func (c *LinkSocksClient) handleDirectCapabilities(m DirectCapabilitiesMessage) 
 	}
 	if !sealed {
 		// Legacy peer: keep the plaintext rendezvous reply it expects.
-		rendezvous := DirectRendezvousMessage{SessionID: m.SessionID, RemoteSessionID: localSession, Candidates: localCandidates, PublicKey: localPub, ProtocolVersion: c.protocolVersion}
+		rendezvous := DirectRendezvousMessage{SessionID: m.SessionID, RemoteSessionID: localSession, Candidates: localCandidates, PublicKey: localPub, ProtocolVersion: c.protocolVersion, Capabilities: SupportedCapabilities}
 		if err := c.sendDirectMessage(rendezvous); err != nil {
 			c.log.Debug().Err(err).Msg("Failed to send direct rendezvous")
 		}
@@ -1689,6 +1757,7 @@ func (c *LinkSocksClient) handleDirectRendezvous(m DirectRendezvousMessage) {
 		}
 		c.directRemoteCandidates = append([]DirectCandidate(nil), m.Candidates...)
 		c.directRemoteProtocolVersion = m.ProtocolVersion
+		c.directRemoteCapabilities = m.Capabilities
 		if len(m.PublicKey) > 0 {
 			c.directRemotePublicKey = append([]byte(nil), m.PublicKey...)
 		}
@@ -2053,7 +2122,7 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 			c.log.Debug().Str("reason", reason).Interface("candidates", cands).Msg("Direct candidates detail")
 		}
 
-		capMsg := DirectCapabilitiesMessage{SessionID: localSession, Candidates: cands, Discoveries: []string{discLabel}, PublicKey: localPub}
+		capMsg := DirectCapabilitiesMessage{SessionID: localSession, Candidates: cands, Discoveries: []string{discLabel}, PublicKey: localPub, Capabilities: SupportedCapabilities}
 		capMsg.ProtocolVersion = c.protocolVersion
 		c.directMu.Lock()
 		c.directDiscoveryLabel = discLabel
@@ -2069,7 +2138,7 @@ func (c *LinkSocksClient) directAgent(ctx context.Context) {
 			c.log.Debug().Err(err).Msg("Failed to send direct capabilities")
 		}
 		for _, sid := range pending {
-			rendezvous := DirectRendezvousMessage{SessionID: sid, RemoteSessionID: localSession, Candidates: cands, PublicKey: localPub, ProtocolVersion: c.protocolVersion}
+			rendezvous := DirectRendezvousMessage{SessionID: sid, RemoteSessionID: localSession, Candidates: cands, PublicKey: localPub, ProtocolVersion: c.protocolVersion, Capabilities: SupportedCapabilities}
 			_ = c.sendDirectMessage(rendezvous)
 		}
 		c.directNotify()
@@ -2703,6 +2772,7 @@ func (c *LinkSocksClient) directResetPeerStateLocked() {
 	c.directRemoteSessionID = uuid.Nil
 	c.directRemoteCandidates = nil
 	c.directRemoteProtocolVersion = 0
+	c.directRemoteCapabilities = 0
 	c.directRemotePublicKey = nil
 	c.directRemoteTokenID = ""
 	c.directPeerSelected = false
@@ -2769,7 +2839,7 @@ func (c *LinkSocksClient) directShouldApplyStatusSessionLocked(session uuid.UUID
 }
 
 func (c *LinkSocksClient) reportError(err error) {
-	if err == nil {
+	if !c.failure.record(err) {
 		return
 	}
 	select {
@@ -2884,78 +2954,54 @@ func directBuildHostCandidates(conn *net.UDPConn, includeLoopback bool) []Direct
 
 // WaitReady start the client and waits for the client to be ready with optional timeout
 func (c *LinkSocksClient) WaitReady(ctx context.Context, timeout time.Duration) error {
+	if err := c.failure.current(); err != nil {
+		return err
+	}
 	c.mu.RLock()
-	if c.closed {
-		c.mu.RUnlock()
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed {
 		return errors.New("client is closed")
 	}
-	c.mu.RUnlock()
 
-	// Start Connect only once; repeated WaitReady calls just wait.
 	c.startOnce.Do(func() {
-		ctx, cancel := context.WithCancel(ctx)
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			c.reportError(errors.New("client is closed"))
+			return
+		}
+		runCtx, cancel := context.WithCancel(ctx)
 		c.cancelFunc = cancel
 		c.mu.Unlock()
 		go func() {
+			defer cancel()
 			defer func() {
 				if r := recover(); r != nil {
 					c.reportError(fmt.Errorf("panic in client Connect: %v", r))
 				}
 			}()
-			if err := c.Connect(ctx); err != nil {
-				c.reportError(err)
+			err := c.Connect(runCtx)
+			if err == nil {
+				err = runCtx.Err()
+				if err == nil {
+					err = errors.New("client stopped")
+				}
 			}
+			c.reportError(err)
 		}()
 	})
 
-	connectedCh := c.ConnectedChan()
-
-	if timeout > 0 {
-		select {
-		case <-connectedCh:
-			if !c.reverse {
-				// For forward proxy, also wait for SOCKS server
-				select {
-				case <-c.socksReady:
-					return nil
-				case err := <-c.errors:
-					return err
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(timeout):
-					return fmt.Errorf("timeout waiting for SOCKS server to be ready")
-				}
-			}
-			return nil
-		case err := <-c.errors:
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(timeout):
-			return fmt.Errorf("timeout waiting for client to be ready")
-		}
-	}
-
-	select {
-	case <-connectedCh:
-		if !c.reverse {
-			// For forward proxy, also wait for SOCKS server
-			select {
-			case <-c.socksReady:
-				return nil
-			case err := <-c.errors:
-				return err
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		return nil
-	case err := <-c.errors:
+	if err := c.failure.wait(ctx, timeout, c.ConnectedChan(), "timeout waiting for client to be ready"); err != nil {
 		return err
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	if !c.reverse {
+		c.mu.RLock()
+		socksReady := c.socksReady
+		c.mu.RUnlock()
+		return c.failure.wait(ctx, timeout, socksReady, "timeout waiting for SOCKS server to be ready")
+	}
+	return nil
 }
 
 // Connect starts the client operation
@@ -3017,7 +3063,7 @@ func (c *LinkSocksClient) startForward(ctx context.Context) error {
 		// Start SOCKS server immediately without waiting
 		go func() {
 			if err := c.runSocksServer(ctx); err != nil {
-				c.errors <- fmt.Errorf("socks server error: %w", err)
+				c.reportError(fmt.Errorf("socks server error: %w", err))
 			}
 		}()
 	}
@@ -3073,9 +3119,11 @@ func (c *LinkSocksClient) startForward(ctx context.Context) error {
 		case <-connectedCh:
 			go func() {
 				if err := c.runSocksServer(ctx); err != nil {
-					c.errors <- fmt.Errorf("socks server error: %w", err)
+					c.reportError(fmt.Errorf("socks server error: %w", err))
 				}
 			}()
+		case <-c.failure.done:
+			return c.failure.err
 		case err := <-errChan:
 			return err
 		case <-ctx.Done():
@@ -3093,8 +3141,8 @@ func (c *LinkSocksClient) startForward(ctx context.Context) error {
 	select {
 	case err := <-errChan:
 		return err
-	case err := <-c.errors:
-		return err
+	case <-c.failure.done:
+		return c.failure.err
 	}
 }
 
@@ -3132,6 +3180,7 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 		q.Set("token", hashStr)
 		q.Set("reverse", strconv.FormatBool(c.reverse))
 		q.Set("instance", c.instanceID.String())
+		q.Set("capabilities", strconv.FormatUint(uint64(SupportedCapabilities), 10))
 		if protocolMajor(c.protocolVersion) == protocolMajor(ProtocolVersionV2) {
 			// Advertise the generation so an upgraded relay stamps its
 			// answers with V2; an unupgraded relay ignores the parameter and
@@ -3181,9 +3230,10 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 	// Send authentication if not using /socket path
 	if u.Path != "/socket" {
 		authMsg := AuthMessage{
-			Reverse:  c.reverse,
-			Token:    c.token,
-			Instance: c.instanceID,
+			Reverse:      c.reverse,
+			Token:        c.token,
+			Instance:     c.instanceID,
+			Capabilities: SupportedCapabilities,
 		}
 
 		c.relay.logMessage(authMsg, "send", wsConn.Label())
@@ -3237,12 +3287,7 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 		if c.retryAuthFailure {
 			return errors.New("authentication failed")
 		}
-		// Return a non-retriable error to prevent reconnection attempts.
-		// Include the server-provided error message when available.
 		serverErr := strings.TrimSpace(authResponse.Error)
-		// A connector secret the relay does not know means the provider
-		// registered another secret (or a plain token). Point at the matching
-		// setup instead of a bare "invalid token".
 		if len(c.connectorPSK) > 0 {
 			detail := serverErr
 			if detail == "" {
@@ -3259,6 +3304,8 @@ func (c *LinkSocksClient) maintainWebSocketConnection(ctx context.Context, index
 		}
 		return &nonRetriableError{msg: "authentication failed: invalid token"}
 	}
+
+	wsConn.SetPeerCapabilities(authResponse.Capabilities)
 
 	// Remember the token assigned by the server (e.g. for anonymous
 	// providers) and use it for reconnects so the same relay is reused.
@@ -3414,11 +3461,12 @@ func (c *LinkSocksClient) startReverse(ctx context.Context) error {
 		close(errChan)
 	}()
 
-	// Return first error
-	if err := <-errChan; err != nil {
+	select {
+	case err := <-errChan:
 		return err
+	case <-c.failure.done:
+		return c.failure.err
 	}
-	return nil
 }
 
 func waitForReconnect(ctx context.Context, delay time.Duration) bool {
@@ -3539,6 +3587,16 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 				}
 
 			case DisconnectMessage:
+				if m.CloseWrite {
+					if c.relay.secure != nil && c.relay.secure.deliverControl(m.ChannelID, m) {
+						continue
+					}
+					if !c.relay.deliverChannelControl(m.ChannelID, m) {
+						c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver TCP half-close")
+						c.relay.disconnectChannel(m.ChannelID)
+					}
+					continue
+				}
 				if m.Error != "" {
 					c.log.Debug().Str("channel_id", m.ChannelID.String()).Str("reason", m.Error).Msg("Disconnected by remote")
 				} else {
@@ -3743,6 +3801,8 @@ func (c *LinkSocksClient) runSocksServer(ctx context.Context) error {
 // handleSocksRequest handles SOCKS5 client request
 func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.Conn) {
 	defer socksConn.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = socksConn.Close() })
+	defer stopClose()
 
 	if c.directMode == DirectModeDirectOnly {
 		c.directMu.Lock()
@@ -3912,6 +3972,11 @@ func (c *LinkSocksClient) Close() {
 		return
 	}
 	c.closed = true
+	if c.cancelFunc != nil {
+		c.cancelFunc()
+		c.cancelFunc = nil
+	}
+	c.setConnectionStatus(false)
 
 	// Close relay if it exists
 	if c.relay != nil {
@@ -3951,12 +4016,6 @@ func (c *LinkSocksClient) Close() {
 		c.websockets = nil
 	}
 
-	// Cancel main worker if it exists
-	if c.cancelFunc != nil {
-		c.cancelFunc()
-		c.cancelFunc = nil
-	}
-
 	c.log.Info().Msg("Client stopped")
 }
 
@@ -3965,6 +4024,8 @@ func (c *LinkSocksClient) Close() {
 // registered literally, which the relay can read; use AddConnectorSecret when
 // the connector should authenticate the channel end to end.
 func (c *LinkSocksClient) AddConnector(connectorToken string) (string, error) {
+	c.connectorManageMu.Lock()
+	defer c.connectorManageMu.Unlock()
 	registered, err := c.addConnectorToken(connectorToken)
 	if err != nil {
 		return "", err
@@ -3982,6 +4043,8 @@ func (c *LinkSocksClient) AddConnector(connectorToken string) (string, error) {
 // never asked to generate it. The returned value is the secret to hand to
 // connectors, and it is never sent to the relay.
 func (c *LinkSocksClient) AddConnectorSecret(secret string) (string, error) {
+	c.connectorManageMu.Lock()
+	defer c.connectorManageMu.Unlock()
 	if secret == "" {
 		generated, err := generateConnectorSecret()
 		if err != nil {
@@ -4074,6 +4137,8 @@ func (c *LinkSocksClient) addConnectorToken(connectorToken string) (string, erro
 			return "", fmt.Errorf("connector request failed: %s", connResp.Error)
 		}
 		return connResp.ConnectorToken, nil
+	case <-c.relay.done:
+		return "", errors.New("client closed while waiting for connector response")
 	case <-time.After(10 * time.Second):
 		return "", errors.New("timeout waiting for connector response")
 	}
@@ -4092,22 +4157,59 @@ func (c *LinkSocksClient) replayConnectorTokens() {
 	c.mu.RUnlock()
 
 	for _, token := range tokens {
-		if _, err := c.AddConnector(token); err != nil {
-			c.log.Warn().Err(err).Str("connector_token", token).Msg("Failed to replay connector token")
+		c.connectorManageMu.Lock()
+		c.mu.RLock()
+		_, registered := c.connectorTokens[token]
+		c.mu.RUnlock()
+		if registered {
+			if _, err := c.addConnectorToken(token); err != nil {
+				c.log.Warn().Err(err).Str("connector_token", token).Msg("Failed to replay connector token")
+			}
 		}
+		c.connectorManageMu.Unlock()
 	}
 	for _, secret := range secrets {
-		if _, err := c.AddConnectorSecret(secret); err != nil {
-			c.log.Warn().Err(err).Msg("Failed to replay connector secret")
+		c.connectorManageMu.Lock()
+		c.mu.RLock()
+		_, registered := c.connectorSecrets[secret]
+		c.mu.RUnlock()
+		if registered {
+			handle := deriveConnectorTokenID(secret)
+			if _, err := c.addConnectorToken(handle); err != nil {
+				c.log.Warn().Err(err).Str("connector_token", handle).Msg("Failed to replay connector secret")
+			}
 		}
+		c.connectorManageMu.Unlock()
 	}
 }
 
-// RemoveConnector sends a request to remove a connector token and waits for response.
-// This function is only available in reverse proxy mode.
+// RemoveConnector removes a connector registered by this client. It accepts the
+// original token, the original shared secret, or its relay-visible handle.
 func (c *LinkSocksClient) RemoveConnector(connectorToken string) error {
 	if !c.reverse {
 		return errors.New("remove connector is only available in reverse proxy mode")
+	}
+
+	c.connectorManageMu.Lock()
+	defer c.connectorManageMu.Unlock()
+
+	handle := connectorToken
+	c.mu.RLock()
+	_, known := c.connectorTokens[connectorToken]
+	if _, isSecret := c.connectorSecrets[connectorToken]; isSecret {
+		handle = deriveConnectorTokenID(connectorToken)
+		known = true
+	}
+	var secrets []string
+	for secret := range c.connectorSecrets {
+		if deriveConnectorTokenID(secret) == handle {
+			known = true
+			secrets = append(secrets, secret)
+		}
+	}
+	c.mu.RUnlock()
+	if !known {
+		return errors.New("connector token is not registered by this client")
 	}
 
 	ws := c.getNextWebSocket()
@@ -4119,7 +4221,7 @@ func (c *LinkSocksClient) RemoveConnector(connectorToken string) error {
 	msg := ConnectorMessage{
 		Operation:      "remove",
 		ChannelID:      channelID,
-		ConnectorToken: connectorToken,
+		ConnectorToken: handle,
 	}
 
 	// Create response channel
@@ -4144,9 +4246,17 @@ func (c *LinkSocksClient) RemoveConnector(connectorToken string) error {
 			return fmt.Errorf("connector request failed: %s", connResp.Error)
 		}
 		c.mu.Lock()
-		delete(c.connectorTokens, connectorToken)
+		delete(c.connectorTokens, handle)
+		for _, secret := range secrets {
+			delete(c.connectorSecrets, secret)
+		}
 		c.mu.Unlock()
+		c.connectorKeysMu.Lock()
+		delete(c.connectorKeys, handle)
+		c.connectorKeysMu.Unlock()
 		return nil
+	case <-c.relay.done:
+		return errors.New("client closed while waiting for connector response")
 	case <-time.After(10 * time.Second):
 		return errors.New("timeout waiting for connector response")
 	}

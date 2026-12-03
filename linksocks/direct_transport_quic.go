@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/quic-go/quic-go"
 )
 
 type clientRelayWriter struct {
@@ -123,6 +125,10 @@ func relayChannelID(msg BaseMessage) (uuid.UUID, bool) {
 		return m.ChannelID, true
 	case SealedMessage:
 		return m.ChannelID, true
+	case DisconnectMessage:
+		if m.CloseWrite {
+			return m.ChannelID, true
+		}
 	}
 	return uuid.Nil, false
 }
@@ -132,6 +138,13 @@ func relayChannelID(msg BaseMessage) (uuid.UUID, bool) {
 func (w *clientRelayWriter) ProtocolVersion() byte {
 	if ws := w.peekLink(); ws != nil {
 		return ws.ProtocolVersion()
+	}
+	return 0
+}
+
+func (w *clientRelayWriter) PeerCapabilities() uint32 {
+	if ws := w.peekLink(); ws != nil {
+		return ws.PeerCapabilities()
 	}
 	return 0
 }
@@ -164,7 +177,8 @@ type directQUICChannelWriter struct {
 	// remote version field whenever the direct peer state resets, and a
 	// sealed channel must not be swapped to the plaintext relay writer
 	// because of that transient zero.
-	sealedResume bool
+	sealedResume     bool
+	peerCapabilities uint32
 }
 
 // latchSealedResume records the sealed-resume contract for this writer from
@@ -175,6 +189,14 @@ func (w *directQUICChannelWriter) latchSealedResume(version byte) {
 	}
 }
 
+func (w *directQUICChannelWriter) latchPeerCapabilities(capabilities uint32) {
+	w.peerCapabilities = capabilities
+}
+
+func (w *directQUICChannelWriter) PeerCapabilities() uint32 {
+	return w.peerCapabilities
+}
+
 func newDirectQUICDialWriter(ctx context.Context, c *LinkSocksClient, p *DirectQUICDataPlane, label string) *directQUICChannelWriter {
 	if ctx == nil {
 		ctx = context.Background()
@@ -183,8 +205,10 @@ func newDirectQUICDialWriter(ctx context.Context, c *LinkSocksClient, p *DirectQ
 	if c != nil {
 		c.directMu.Lock()
 		version := c.directRemoteProtocolVersion
+		capabilities := c.directRemoteCapabilities
 		c.directMu.Unlock()
 		w.latchSealedResume(version)
+		w.latchPeerCapabilities(capabilities)
 	}
 	return w
 }
@@ -210,7 +234,11 @@ func (w *directQUICChannelWriter) DirectLink() bool { return true }
 // connection fails and the entry side re-establishes the channel through a
 // fresh sealed session instead.
 func (w *directQUICChannelWriter) RefuseRelayFallback() bool {
-	return w.sealedResume
+	return w.sealedResume || w.relayResumeDisabled()
+}
+
+func (w *directQUICChannelWriter) relayResumeDisabled() bool {
+	return w.c != nil && w.c.directMode == DirectModeDirectOnly
 }
 
 func (w *directQUICChannelWriter) Fallback() MessageWriter {
@@ -255,12 +283,14 @@ func (w *directQUICChannelWriter) WriteMessage(msg BaseMessage) error {
 			peerSessionID = w.c.directRemoteSessionID
 		}
 		remoteProtocolVersion := w.c.directRemoteProtocolVersion
+		remoteCapabilities := w.c.directRemoteCapabilities
 		w.c.directMu.Unlock()
 		// Latch the sealed-resume contract before any write: the refuser must
 		// stay true for the writer's lifetime regardless of later peer-state
 		// resets, or a live sealed channel could be swapped to the plaintext
 		// relay writer when a version field is transiently zero.
 		w.latchSealedResume(remoteProtocolVersion)
+		w.latchPeerCapabilities(remoteCapabilities)
 		channel.enableMigration(protocolUsesPlaintextMigration(remoteProtocolVersion) ||
 			protocolUsesSealedResume(remoteProtocolVersion, req.Protocol))
 		if w.sealedResume && req.Protocol == "tcp" && w.c.relay.secure != nil {
@@ -323,7 +353,7 @@ func (w *directQUICChannelWriter) getOrOpenChannel(msg BaseMessage) (*directQUIC
 		}
 		w.mu.Unlock()
 
-		ch, err := w.p.OpenChannel(context.Background(), req)
+		ch, err := w.p.OpenChannel(w.ctx, req)
 		if err != nil {
 			return nil, false, err
 		}
@@ -368,6 +398,12 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 			if ctx.Err() != nil {
 				return
 			}
+			var streamErr *quic.StreamError
+			if errors.Is(err, io.EOF) || (errors.As(err, &streamErr) && streamErr.ErrorCode == 0) {
+				c.relay.disconnectChannel(channelID)
+				_ = ch.Close()
+				return
+			}
 			c.directMu.Lock()
 			if c.directReadBackoff < c.reconnectDelay/6 {
 				c.directReadBackoff = c.reconnectDelay / 6
@@ -410,6 +446,13 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 			}
 
 		case DisconnectMessage:
+			if m.CloseWrite {
+				if !c.relay.deliverChannelControl(m.ChannelID, m) {
+					c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver direct TCP half-close")
+					c.relay.disconnectChannel(m.ChannelID)
+				}
+				continue
+			}
 			c.relay.disconnectChannel(m.ChannelID)
 			_ = ch.Close()
 			return
