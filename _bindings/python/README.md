@@ -351,6 +351,68 @@ server = Server(entry_access_control=rules, dial_access_control=rules)
 
 Entry control (`entry_access_control`) restricts what the local SOCKS entry accepts; dial control (`dial_access_control`) restricts the destinations actually dialed outbound. On the server side, per-token `rules` override the server-level entry control for that token.
 
+## Extended SDK Configuration
+
+The same options are available in both the CFFI and gopy backends.
+
+```python
+from linksocks import AccessControl, AccessRule, Client, PortPool, ReverseTokenOptions, Server
+
+rules = AccessControl([
+    AccessRule(addrs=["192.0.2.0/24"], ports=[22, (8000, 8010)]),
+])
+
+pool = PortPool.from_range(20000, 20010)
+server = Server(
+    ws_host="0.0.0.0",
+    ws_port=8765,
+    port_pool=pool,
+    api_key="primary",
+    api_keys=["automation"],
+    transport_grace="30s",
+    ping_interval="30s",
+    upstream_proxy="proxy.example:8080",
+    upstream_proxy_type="http",
+    entry_access_control=rules,
+    dial_access_control=rules,
+)
+
+provider = Client(
+    "provider-token",
+    ws_url="wss://relay.example",
+    reverse=True,
+    protocol_version="v2",
+    reconnect=True,
+    retry_auth_failure=True,
+    ech="auto",
+    direct_mode="auto",
+    direct_discovery="stun",
+    stun_servers=["stun.example:3478"],
+    stun_timeout="2s",
+    direct_host_candidates="auto",
+    direct_upnp=False,
+    direct_only_action="exit",
+    connector_token_secret="shared-connector-secret",
+    dial_access_control=rules,
+)
+
+token = server.add_reverse_token(
+    ReverseTokenOptions(
+        token="managed-provider",
+        allow_manage_connector=True,
+        rules=rules,
+    )
+)
+```
+
+`PortPool` accepts an explicit list or `PortPool.from_range(start, end)`.
+`AccessControl` provides `allow(host, port)`, `empty`, and `raw_rules()`.
+`ReverseTokenOptions` groups reverse-token settings, including optional per-token entry rules.
+`Client` also provides `add_connector_secret()` and `remove_connector()` for shared connector credentials.
+
+Long-running operations have matching `async_*` methods, including token creation/removal and `wait_ready()`.
+Both `Server`, `Client`, and `Web` support synchronous and asynchronous context managers.
+
 ## Advanced Examples
 
 ### Relay Proxy with Connector Management

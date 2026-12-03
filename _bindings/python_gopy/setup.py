@@ -125,8 +125,7 @@ def build_gopy_bindings() -> None:
         run([str(py), "-m", "pip", "install", "pybindgen", "setuptools", "wheel"])
 
         gopy_exe = scripts_dir / ("gopy.exe" if platform.system().lower() == "windows" else "gopy")
-        gopy_version = os.environ.get("LINKSOCKSLIB_GOPY_VERSION", "latest")
-
+        gopy_version = os.environ.get("LINKSOCKSLIB_GOPY_VERSION", "v0.5.0")
         go_env = env.copy()
         go_env["GOBIN"] = str(scripts_dir)
         go_env["GOCACHE"] = str(tmpdir / "gocache")
@@ -134,6 +133,7 @@ def build_gopy_bindings() -> None:
 
         # Install gopy as a Go tool. The PyPI 'gopy' package is not executable via `python -m gopy`.
         run(["go", "install", f"github.com/go-python/gopy@{gopy_version}"], env=go_env)
+        run(["go", "install", "golang.org/x/tools/cmd/goimports@v0.29.0"], env=go_env)
         if not gopy_exe.exists():
             raise RuntimeError(f"gopy executable was not installed at {gopy_exe}")
 
@@ -155,7 +155,9 @@ def build_gopy_bindings() -> None:
             "-dynamic-link=true",
             pkg_arg,
         ]
-        run(cmd, cwd=go_cwd, env=env)
+        gopy_env = env.copy()
+        gopy_env["PATH"] = str(scripts_dir) + os.pathsep + gopy_env.get("PATH", "")
+        run(cmd, cwd=go_cwd, env=gopy_env)
 
         patch_generated_bindings(out_dir)
 
@@ -329,7 +331,7 @@ if _editable_wheel is not None:
 
 setup(
     name="linksockslib",
-    version="1.14.5",
+    version="1.15.0",
     description="gopy backend package for linksocks",
     long_description="gopy backend package containing the linksockslib extension.",
     long_description_content_type="text/plain",

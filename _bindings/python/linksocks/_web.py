@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
-from typing import Any, List, Optional
+import threading
+from typing import Any, Callable, List, Optional, Union
 
 from linksocks_ffi import Web as _FFIWeb
 
@@ -14,6 +16,22 @@ from ._base import (
     _logger,
     _to_duration,
 )
+
+
+def _dispatch_host_updates(wait_host_update, callback, stop_event, logger) -> None:
+    while not stop_event.is_set():
+        try:
+            host = wait_host_update(1000)
+        except Exception:
+            if not stop_event.is_set():
+                logger.exception("Web registration event stream stopped")
+            return
+        if not host:
+            continue
+        try:
+            callback(host)
+        except Exception:
+            logger.exception("Web registration callback failed")
 
 
 class Web:
@@ -27,6 +45,9 @@ class Web:
     Pass ``error_page`` with a path to an HTML file to replace the page
     visitors see when a request fails. The file may use ``{{status}}``,
     ``{{title}}`` and ``{{message}}`` placeholders.
+
+    Pass ``on_registered`` to receive the assigned hostname after registration
+    and whenever the relay rotates it. The callback runs on a background thread.
     """
 
     def __init__(
@@ -40,13 +61,23 @@ class Web:
         insecure: bool = False,
         no_reconnect: bool = False,
         reconnect_delay: Optional[DurationLike] = None,
+        ech: Optional[str] = None,
+        ech_config: Optional[Union[str, bytes]] = None,
         logger: Optional[logging.Logger] = None,
+        on_registered: Optional[Callable[[str], None]] = None,
     ) -> None:
         if not backends:
             raise ValueError("at least one backend is required")
+        if on_registered is not None and not callable(on_registered):
+            raise TypeError("on_registered must be callable")
         if logger is None:
             logger = _logger
 
+        self._callback_stop = threading.Event()
+        self._close_lock = threading.Lock()
+        self._close_done = threading.Event()
+        self._close_started = False
+        self._callback_thread: Optional[threading.Thread] = None
         self._managed_logger = BufferZerologLogger(logger, f"web_{id(self)}")
         cfg: dict[str, Any] = {
             "url": url,
@@ -57,10 +88,21 @@ class Web:
             "insecure": bool(insecure),
             "no_reconnect": bool(no_reconnect),
             "reconnect_delay_ns": _to_duration(reconnect_delay),
+            "ech": ech or "",
+            "ech_config": base64.b64encode(ech_config).decode("ascii") if isinstance(ech_config, bytes) else (ech_config or ""),
             "logger_id": self._managed_logger.logger_id,
+            "notify_host_updates": on_registered is not None,
         }
         self._host = ""
         self._raw = _FFIWeb(cfg)
+        if on_registered is not None:
+            self._callback_thread = threading.Thread(
+                target=_dispatch_host_updates,
+                args=(self._raw.wait_host_update, on_registered, self._callback_stop, self.log),
+                name=f"linksocks-web-callback-{id(self)}",
+                daemon=True,
+            )
+            self._callback_thread.start()
 
     @property
     def log(self) -> logging.Logger:
@@ -78,7 +120,9 @@ class Web:
         """Block until the site is registered and return its hostname."""
         timeout_ms = 0
         if timeout is not None:
-            timeout_ms = int(_to_duration(timeout) / 1_000_000)
+            timeout_ns = _to_duration(timeout)
+            if timeout_ns > 0:
+                timeout_ms = (timeout_ns + 999_999) // 1_000_000
         if not self._raw:
             raise RuntimeError("web provider is closed")
         self._host = self._raw.wait_registered(timeout_ms)
@@ -86,19 +130,50 @@ class Web:
 
     async def async_wait_ready(self, timeout: Optional[DurationLike] = None) -> str:
         """Asynchronously wait for registration and return the hostname."""
-        return await asyncio.to_thread(self.wait_ready, timeout)
+        try:
+            return await asyncio.to_thread(self.wait_ready, timeout)
+        except asyncio.CancelledError:
+            await asyncio.shield(asyncio.to_thread(self.close))
+            raise
 
     def close(self) -> None:
         """Stop the provider and release its relay registration."""
-        if getattr(self, "_raw", None):
-            self._raw.close()
-            self._raw = None
-        if getattr(self, "_managed_logger", None):
-            try:
-                self._managed_logger.cleanup()
-            except Exception:
-                pass
+        close_lock = getattr(self, "_close_lock", None)
+        if close_lock is None:
+            return
+        with close_lock:
+            if self._close_started:
+                owner = False
+                raw = None
+            else:
+                self._close_started = True
+                owner = True
+                raw = getattr(self, "_raw", None)
+                self._raw = None
+        if not owner:
+            if threading.current_thread() is not getattr(self, "_callback_thread", None):
+                self._close_done.wait()
+            return
 
+        stop_event = getattr(self, "_callback_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        try:
+            if raw is not None:
+                raw.close()
+        finally:
+            try:
+                thread = getattr(self, "_callback_thread", None)
+                if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+                    thread.join(timeout=1)
+            finally:
+                managed_logger = getattr(self, "_managed_logger", None)
+                if managed_logger is not None:
+                    try:
+                        managed_logger.cleanup()
+                    except Exception:
+                        pass
+                self._close_done.set()
     async def async_close(self) -> None:
         """Stop the provider asynchronously."""
         await asyncio.to_thread(self.close)

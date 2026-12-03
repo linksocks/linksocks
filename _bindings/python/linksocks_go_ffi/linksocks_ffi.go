@@ -56,14 +56,17 @@ var (
 )
 
 type webHandle struct {
-	cancel     context.CancelFunc
-	done       chan struct{}
-	registered chan struct{}
-	register   sync.Once
+	cancel            context.CancelFunc
+	done              chan struct{}
+	registered        chan struct{}
+	register          sync.Once
+	hostUpdateSignal  chan struct{}
+	notifyHostUpdates bool
 
-	mu   sync.Mutex
-	host string
-	err  error
+	mu          sync.Mutex
+	host        string
+	hostUpdates []string
+	err         error
 }
 
 func newWebHandle(v *webHandle) handle {
@@ -94,10 +97,55 @@ func delWeb(h handle) {
 func (w *webHandle) setHost(host string) {
 	w.mu.Lock()
 	w.host = host
+	if w.notifyHostUpdates {
+		w.hostUpdates = append(w.hostUpdates, host)
+	}
 	w.mu.Unlock()
+	if w.notifyHostUpdates {
+		select {
+		case w.hostUpdateSignal <- struct{}{}:
+		default:
+		}
+	}
 	w.register.Do(func() { close(w.registered) })
 }
 
+func (w *webHandle) waitHostUpdate(timeout time.Duration) (string, error) {
+	if !w.notifyHostUpdates {
+		return "", errors.New("host update notifications are disabled")
+	}
+	var timer *time.Timer
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		timer = time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+	for {
+		w.mu.Lock()
+		if len(w.hostUpdates) > 0 {
+			host := w.hostUpdates[0]
+			w.hostUpdates[0] = ""
+			w.hostUpdates = w.hostUpdates[1:]
+			w.mu.Unlock()
+			return host, nil
+		}
+		w.mu.Unlock()
+		select {
+		case <-w.hostUpdateSignal:
+		case <-w.done:
+			w.mu.Lock()
+			err := w.err
+			w.mu.Unlock()
+			if err == nil {
+				err = errors.New("web provider stopped before host update")
+			}
+			return "", err
+		case <-timeoutCh:
+			return "", nil
+		}
+	}
+}
 func newServerHandle(v *linksocks.LinkSocksServer) handle {
 	mu.Lock()
 	h := nextHandle
@@ -197,28 +245,31 @@ func linksocks_parse_duration(s *C.char, out *C.int64_t) *C.char {
 }
 
 type serverConfig struct {
-	WSHost               string   `json:"ws_host"`
-	WSPort               int      `json:"ws_port"`
-	SocksHost            string   `json:"socks_host"`
-	SocksWaitClient      *bool    `json:"socks_wait_client"`
-	BufferSize           *int     `json:"buffer_size"`
-	APIKey               string   `json:"api_key"`
-	APIKeys              []string `json:"api_keys"`
-	ChannelTimeoutNs     *int64   `json:"channel_timeout_ns"`
-	ConnectTimeoutNs     *int64   `json:"connect_timeout_ns"`
-	ConnectorWaitNs      *int64   `json:"connector_wait_ns"`
-	FastOpen             *bool    `json:"fast_open"`
-	UpstreamProxy        string   `json:"upstream_proxy"`
-	UpstreamUsername     string   `json:"upstream_username"`
-	UpstreamPassword     string   `json:"upstream_password"`
-	DirectEnable         *bool    `json:"direct_enable"`
-	DirectRendezvousUDP  *bool    `json:"direct_rendezvous_udp"`
-	DirectRendezvousHost string   `json:"direct_rendezvous_host"`
-	DirectRendezvousPort *int     `json:"direct_rendezvous_port"`
-	LoggerID             string   `json:"logger_id"`
-
-	EntryAccessControl []accessRuleJSON `json:"entry_access_control"`
-	DialAccessControl  []accessRuleJSON `json:"dial_access_control"`
+	WSHost               string           `json:"ws_host"`
+	WSPort               int              `json:"ws_port"`
+	SocksHost            string           `json:"socks_host"`
+	SocksWaitClient      *bool            `json:"socks_wait_client"`
+	BufferSize           *int             `json:"buffer_size"`
+	APIKey               string           `json:"api_key"`
+	APIKeys              []string         `json:"api_keys"`
+	PortPool             *[]int           `json:"port_pool"`
+	ChannelTimeoutNs     *int64           `json:"channel_timeout_ns"`
+	ConnectTimeoutNs     *int64           `json:"connect_timeout_ns"`
+	ConnectorWaitNs      *int64           `json:"connector_wait_ns"`
+	TransportGraceNs     *int64           `json:"transport_grace_ns"`
+	PingIntervalNs       *int64           `json:"ping_interval_ns"`
+	FastOpen             *bool            `json:"fast_open"`
+	UpstreamProxy        string           `json:"upstream_proxy"`
+	UpstreamProxyType    string           `json:"upstream_proxy_type"`
+	UpstreamUsername     string           `json:"upstream_username"`
+	UpstreamPassword     string           `json:"upstream_password"`
+	DirectEnable         *bool            `json:"direct_enable"`
+	DirectRendezvousUDP  *bool            `json:"direct_rendezvous_udp"`
+	DirectRendezvousHost string           `json:"direct_rendezvous_host"`
+	DirectRendezvousPort *int             `json:"direct_rendezvous_port"`
+	LoggerID             string           `json:"logger_id"`
+	EntryAccessControl   []accessRuleJSON `json:"entry_access_control"`
+	DialAccessControl    []accessRuleJSON `json:"dial_access_control"`
 }
 
 type reverseTokenOptions struct {
@@ -230,8 +281,6 @@ type reverseTokenOptions struct {
 	Rules                []accessRuleJSON `json:"rules"`
 }
 
-// accessRuleJSON mirrors linksocks.AccessRule for JSON config parsing. PortSpec
-// handles both a single number (80) and a [start, end] pair ([90,150]).
 type accessRuleJSON struct {
 	Addrs []string             `json:"addrs"`
 	Ports []linksocks.PortSpec `json:"ports"`
@@ -245,39 +294,82 @@ func toAccessControl(rules []accessRuleJSON) (*linksocks.AccessControl, error) {
 	return linksocks.NewAccessControl(goRules)
 }
 
-type clientConfig struct {
-	WSURL             string   `json:"ws_url"`
-	Reverse           *bool    `json:"reverse"`
-	SocksHost         string   `json:"socks_host"`
-	SocksPort         *int     `json:"socks_port"`
-	SocksUsername     string   `json:"socks_username"`
-	SocksPassword     string   `json:"socks_password"`
-	SocksWaitServer   *bool    `json:"socks_wait_server"`
-	Reconnect         *bool    `json:"reconnect"`
-	ReconnectDelayNs  *int64   `json:"reconnect_delay_ns"`
-	BufferSize        *int     `json:"buffer_size"`
-	ChannelTimeoutNs  *int64   `json:"channel_timeout_ns"`
-	ConnectTimeoutNs  *int64   `json:"connect_timeout_ns"`
-	Threads           *int     `json:"threads"`
-	FastOpen          *bool    `json:"fast_open"`
-	UpstreamProxy     string   `json:"upstream_proxy"`
-	UpstreamUsername  string   `json:"upstream_username"`
-	UpstreamPassword  string   `json:"upstream_password"`
-	NoEnvProxy        *bool    `json:"no_env_proxy"`
-	ProtocolVersion   string   `json:"protocol_version"`
-	DirectMode        string   `json:"direct_mode"`
-	DirectDiscovery   string   `json:"direct_discovery"`
-	DirectHostCands   string   `json:"direct_host_candidates"`
-	StunServers       []string `json:"stun_servers"`
-	DirectOnlyAction  string   `json:"direct_only_action"`
-	DirectUPnP        *bool    `json:"direct_upnp"`
-	DirectUPnPLease   *int64   `json:"direct_upnp_lease_ns"`
-	DirectUPnPKeep    *bool    `json:"direct_upnp_keep"`
-	DirectUPnPExtPort *int     `json:"direct_upnp_external_port"`
-	LoggerID          string   `json:"logger_id"`
+//export linksocks_access_control_validate
+func linksocks_access_control_validate(rulesJSON *C.char) *C.char {
+	rules := []accessRuleJSON{}
+	if rulesJSON != nil && C.GoString(rulesJSON) != "" {
+		if err := json.Unmarshal([]byte(C.GoString(rulesJSON)), &rules); err != nil {
+			return errStr(err)
+		}
+	}
+	_, err := toAccessControl(rules)
+	return errStr(err)
+}
 
-	EntryAccessControl []accessRuleJSON `json:"entry_access_control"`
-	DialAccessControl  []accessRuleJSON `json:"dial_access_control"`
+//export linksocks_access_control_allow
+func linksocks_access_control_allow(rulesJSON *C.char, host *C.char, port C.int, out *C.int) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = 0
+	rules := []accessRuleJSON{}
+	if rulesJSON != nil && C.GoString(rulesJSON) != "" {
+		if err := json.Unmarshal([]byte(C.GoString(rulesJSON)), &rules); err != nil {
+			return errStr(err)
+		}
+	}
+	ac, err := toAccessControl(rules)
+	if err != nil {
+		return errStr(err)
+	}
+	if ac.Allow(C.GoString(host), int(port)) {
+		*out = 1
+	}
+	return nil
+}
+
+type clientConfig struct {
+	WSURL                        string           `json:"ws_url"`
+	Reverse                      *bool            `json:"reverse"`
+	SocksHost                    string           `json:"socks_host"`
+	SocksPort                    *int             `json:"socks_port"`
+	SocksUsername                string           `json:"socks_username"`
+	SocksPassword                string           `json:"socks_password"`
+	SocksWaitServer              *bool            `json:"socks_wait_server"`
+	Reconnect                    *bool            `json:"reconnect"`
+	ReconnectDelayNs             *int64           `json:"reconnect_delay_ns"`
+	RetryAuthFailure             *bool            `json:"retry_auth_failure"`
+	BufferSize                   *int             `json:"buffer_size"`
+	ChannelTimeoutNs             *int64           `json:"channel_timeout_ns"`
+	ConnectTimeoutNs             *int64           `json:"connect_timeout_ns"`
+	TransportGraceNs             *int64           `json:"transport_grace_ns"`
+	ChannelCleanupDelayNs        *int64           `json:"channel_cleanup_delay_ns"`
+	Threads                      *int             `json:"threads"`
+	FastOpen                     *bool            `json:"fast_open"`
+	UpstreamProxy                string           `json:"upstream_proxy"`
+	UpstreamProxyType            string           `json:"upstream_proxy_type"`
+	UpstreamUsername             string           `json:"upstream_username"`
+	UpstreamPassword             string           `json:"upstream_password"`
+	NoEnvProxy                   *bool            `json:"no_env_proxy"`
+	ProtocolVersion              string           `json:"protocol_version"`
+	ECH                          string           `json:"ech"`
+	ECHConfig                    string           `json:"ech_config"`
+	ConnectorTokenSecret         string           `json:"connector_token_secret"`
+	DirectMode                   string           `json:"direct_mode"`
+	DirectDiscovery              string           `json:"direct_discovery"`
+	DirectHostCands              string           `json:"direct_host_candidates"`
+	StunServers                  []string         `json:"stun_servers"`
+	StunTimeoutNs                *int64           `json:"stun_timeout_ns"`
+	DirectOnlyAction             string           `json:"direct_only_action"`
+	DirectUPnP                   *bool            `json:"direct_upnp"`
+	DirectUPnPLease              *int64           `json:"direct_upnp_lease_ns"`
+	DirectUPnPKeep               *bool            `json:"direct_upnp_keep"`
+	DirectUPnPExtPort            *int             `json:"direct_upnp_external_port"`
+	DirectProbeBackoffBaseNs     *int64           `json:"direct_probe_backoff_base_ns"`
+	DirectQUICHandshakeTimeoutNs *int64           `json:"direct_quic_handshake_timeout_ns"`
+	LoggerID                     string           `json:"logger_id"`
+	EntryAccessControl           []accessRuleJSON `json:"entry_access_control"`
+	DialAccessControl            []accessRuleJSON `json:"dial_access_control"`
 }
 
 //export linksocks_server_new
@@ -291,7 +383,6 @@ func linksocks_server_new(cfgJSON *C.char, out *C.uint64_t) *C.char {
 			return errStr(err)
 		}
 	}
-
 	opt := linksocks.DefaultServerOption()
 	if cfg.LoggerID != "" {
 		opt.WithLogger(linksocks.NewLoggerWithID(cfg.LoggerID))
@@ -307,6 +398,9 @@ func linksocks_server_new(cfgJSON *C.char, out *C.uint64_t) *C.char {
 	}
 	if cfg.SocksWaitClient != nil {
 		opt.WithSocksWaitClient(*cfg.SocksWaitClient)
+	}
+	if cfg.PortPool != nil {
+		opt.WithPortPool(linksocks.NewPortPool(*cfg.PortPool))
 	}
 	if cfg.BufferSize != nil {
 		opt.WithBufferSize(*cfg.BufferSize)
@@ -326,6 +420,12 @@ func linksocks_server_new(cfgJSON *C.char, out *C.uint64_t) *C.char {
 	if cfg.ConnectorWaitNs != nil {
 		opt.WithConnectorWait(time.Duration(*cfg.ConnectorWaitNs))
 	}
+	if cfg.TransportGraceNs != nil {
+		opt.WithTransportGrace(time.Duration(*cfg.TransportGraceNs))
+	}
+	if cfg.PingIntervalNs != nil {
+		opt.WithPingInterval(time.Duration(*cfg.PingIntervalNs))
+	}
 	if cfg.FastOpen != nil {
 		opt.WithFastOpen(*cfg.FastOpen)
 	}
@@ -344,24 +444,26 @@ func linksocks_server_new(cfgJSON *C.char, out *C.uint64_t) *C.char {
 	if cfg.UpstreamProxy != "" {
 		opt.WithUpstreamProxy(cfg.UpstreamProxy)
 	}
+	if cfg.UpstreamProxyType != "" {
+		opt.WithUpstreamProxyType(linksocks.ProxyType(cfg.UpstreamProxyType))
+	}
 	if cfg.UpstreamUsername != "" || cfg.UpstreamPassword != "" {
 		opt.WithUpstreamAuth(cfg.UpstreamUsername, cfg.UpstreamPassword)
 	}
-	if len(cfg.EntryAccessControl) != 0 {
+	if len(cfg.EntryAccessControl) > 0 {
 		ac, err := toAccessControl(cfg.EntryAccessControl)
 		if err != nil {
 			return errStr(err)
 		}
 		opt.WithEntryAccessControl(ac)
 	}
-	if len(cfg.DialAccessControl) != 0 {
+	if len(cfg.DialAccessControl) > 0 {
 		ac, err := toAccessControl(cfg.DialAccessControl)
 		if err != nil {
 			return errStr(err)
 		}
 		opt.WithDialAccessControl(ac)
 	}
-
 	srv := linksocks.NewLinkSocksServer(opt)
 	h := newServerHandle(srv)
 	*out = C.uint64_t(h)
@@ -391,6 +493,19 @@ func linksocks_server_close(h C.uint64_t) *C.char {
 
 //export linksocks_server_add_forward_token
 func linksocks_server_add_forward_token(h C.uint64_t, token *C.char) *C.char {
+	var result *C.char
+	if err := linksocks_server_add_forward_token_checked(h, token, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_server_add_forward_token_checked
+func linksocks_server_add_forward_token_checked(h C.uint64_t, token *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	srv, err := getServer(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -399,11 +514,25 @@ func linksocks_server_add_forward_token(h C.uint64_t, token *C.char) *C.char {
 	if err != nil {
 		return errStr(err)
 	}
-	return cstr(tok)
+	*out = cstr(tok)
+	return nil
 }
 
 //export linksocks_server_add_reverse_token
 func linksocks_server_add_reverse_token(h C.uint64_t, optsJSON *C.char) *C.char {
+	var result *C.char
+	if err := linksocks_server_add_reverse_token_checked(h, optsJSON, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_server_add_reverse_token_checked
+func linksocks_server_add_reverse_token_checked(h C.uint64_t, optsJSON *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	srv, err := getServer(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -449,7 +578,8 @@ func linksocks_server_add_reverse_token(h C.uint64_t, optsJSON *C.char) *C.char 
 	if err != nil {
 		return errStr(err)
 	}
-	return cstr(string(b))
+	*out = cstr(string(b))
+	return nil
 }
 
 //export linksocks_server_remove_token
@@ -471,6 +601,19 @@ func linksocks_server_remove_token(h C.uint64_t, token *C.char, out *C.int) *C.c
 
 //export linksocks_server_add_connector_token
 func linksocks_server_add_connector_token(h C.uint64_t, connector *C.char, reverseToken *C.char) *C.char {
+	var result *C.char
+	if err := linksocks_server_add_connector_token_checked(h, connector, reverseToken, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_server_add_connector_token_checked
+func linksocks_server_add_connector_token_checked(h C.uint64_t, connector *C.char, reverseToken *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	srv, err := getServer(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -479,11 +622,25 @@ func linksocks_server_add_connector_token(h C.uint64_t, connector *C.char, rever
 	if err != nil {
 		return errStr(err)
 	}
-	return cstr(tok)
+	*out = cstr(tok)
+	return nil
 }
 
 //export linksocks_server_add_forward_token_with_rules
 func linksocks_server_add_forward_token_with_rules(h C.uint64_t, token *C.char, rulesJSON *C.char) *C.char {
+	var result *C.char
+	if err := linksocks_server_add_forward_token_with_rules_checked(h, token, rulesJSON, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_server_add_forward_token_with_rules_checked
+func linksocks_server_add_forward_token_with_rules_checked(h C.uint64_t, token *C.char, rulesJSON *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	srv, err := getServer(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -502,11 +659,25 @@ func linksocks_server_add_forward_token_with_rules(h C.uint64_t, token *C.char, 
 	if err != nil {
 		return errStr(err)
 	}
-	return cstr(tok)
+	*out = cstr(tok)
+	return nil
 }
 
 //export linksocks_server_add_connector_token_with_rules
 func linksocks_server_add_connector_token_with_rules(h C.uint64_t, connector *C.char, reverseToken *C.char, rulesJSON *C.char) *C.char {
+	var result *C.char
+	if err := linksocks_server_add_connector_token_with_rules_checked(h, connector, reverseToken, rulesJSON, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_server_add_connector_token_with_rules_checked
+func linksocks_server_add_connector_token_with_rules_checked(h C.uint64_t, connector *C.char, reverseToken *C.char, rulesJSON *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	srv, err := getServer(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -525,7 +696,8 @@ func linksocks_server_add_connector_token_with_rules(h C.uint64_t, connector *C.
 	if err != nil {
 		return errStr(err)
 	}
-	return cstr(tok)
+	*out = cstr(tok)
+	return nil
 }
 
 //export linksocks_server_connector_wait_count
@@ -595,7 +767,6 @@ func linksocks_client_new(token *C.char, cfgJSON *C.char, out *C.uint64_t) *C.ch
 			return errStr(err)
 		}
 	}
-
 	opt := linksocks.DefaultClientOption()
 	if cfg.LoggerID != "" {
 		opt.WithLogger(linksocks.NewLoggerWithID(cfg.LoggerID))
@@ -624,6 +795,9 @@ func linksocks_client_new(token *C.char, cfgJSON *C.char, out *C.uint64_t) *C.ch
 	if cfg.Reconnect != nil {
 		opt.WithReconnect(*cfg.Reconnect)
 	}
+	if cfg.RetryAuthFailure != nil {
+		opt.WithRetryAuthFailure(*cfg.RetryAuthFailure)
+	}
 	if cfg.ReconnectDelayNs != nil {
 		opt.WithReconnectDelay(time.Duration(*cfg.ReconnectDelayNs))
 	}
@@ -636,6 +810,12 @@ func linksocks_client_new(token *C.char, cfgJSON *C.char, out *C.uint64_t) *C.ch
 	if cfg.ConnectTimeoutNs != nil {
 		opt.WithConnectTimeout(time.Duration(*cfg.ConnectTimeoutNs))
 	}
+	if cfg.TransportGraceNs != nil {
+		opt.WithTransportGrace(time.Duration(*cfg.TransportGraceNs))
+	}
+	if cfg.ChannelCleanupDelayNs != nil {
+		opt.WithChannelCleanupDelay(time.Duration(*cfg.ChannelCleanupDelayNs))
+	}
 	if cfg.Threads != nil {
 		opt.WithThreads(*cfg.Threads)
 	}
@@ -645,39 +825,42 @@ func linksocks_client_new(token *C.char, cfgJSON *C.char, out *C.uint64_t) *C.ch
 	if cfg.UpstreamProxy != "" {
 		opt.WithUpstreamProxy(cfg.UpstreamProxy)
 	}
+	if cfg.UpstreamProxyType != "" {
+		opt.WithUpstreamProxyType(linksocks.ProxyType(cfg.UpstreamProxyType))
+	}
 	if cfg.UpstreamUsername != "" || cfg.UpstreamPassword != "" {
 		opt.WithUpstreamAuth(cfg.UpstreamUsername, cfg.UpstreamPassword)
 	}
 	if cfg.DirectMode != "" {
-		m, err := linksocks.ParseDirectMode(cfg.DirectMode)
+		mode, err := linksocks.ParseDirectMode(cfg.DirectMode)
 		if err != nil {
 			return errStr(err)
 		}
-		opt.WithDirectMode(m)
+		opt.WithDirectMode(mode)
 	}
 	if cfg.DirectDiscovery != "" {
-		d, err := linksocks.ParseDirectDiscovery(cfg.DirectDiscovery)
+		discovery, err := linksocks.ParseDirectDiscovery(cfg.DirectDiscovery)
 		if err != nil {
 			return errStr(err)
 		}
-		opt.WithDirectDiscovery(d)
+		opt.WithDirectDiscovery(discovery)
 	}
 	if len(cfg.StunServers) > 0 {
 		opt.WithStunServers(cfg.StunServers)
 	}
 	if cfg.DirectOnlyAction != "" {
-		a, err := linksocks.ParseDirectOnlyAction(cfg.DirectOnlyAction)
+		action, err := linksocks.ParseDirectOnlyAction(cfg.DirectOnlyAction)
 		if err != nil {
 			return errStr(err)
 		}
-		opt.WithDirectOnlyAction(a)
+		opt.WithDirectOnlyAction(action)
 	}
 	if cfg.DirectHostCands != "" {
-		m, err := linksocks.ParseDirectHostCandidatesMode(cfg.DirectHostCands)
+		mode, err := linksocks.ParseDirectHostCandidatesMode(cfg.DirectHostCands)
 		if err != nil {
 			return errStr(err)
 		}
-		opt.WithDirectHostCandidatesMode(m)
+		opt.WithDirectHostCandidatesMode(mode)
 	}
 	if cfg.DirectUPnP != nil {
 		opt.WithDirectUPnP(*cfg.DirectUPnP)
@@ -695,27 +878,52 @@ func linksocks_client_new(token *C.char, cfgJSON *C.char, out *C.uint64_t) *C.ch
 		opt.WithNoEnvProxy(*cfg.NoEnvProxy)
 	}
 	if cfg.ProtocolVersion != "" {
-		v, err := linksocks.ParseProtocolGeneration(cfg.ProtocolVersion)
+		version, err := linksocks.ParseProtocolGeneration(cfg.ProtocolVersion)
 		if err != nil {
 			return errStr(err)
 		}
-		opt.WithProtocolVersion(v)
+		opt.WithProtocolVersion(version)
 	}
-	if len(cfg.EntryAccessControl) != 0 {
+	if cfg.ECH != "" {
+		mode, err := linksocks.ParseECHMode(cfg.ECH)
+		if err != nil {
+			return errStr(err)
+		}
+		opt.WithECH(mode)
+	}
+	if cfg.ECHConfig != "" {
+		config, err := linksocks.ParseECHConfig(cfg.ECHConfig)
+		if err != nil {
+			return errStr(err)
+		}
+		opt.WithECHConfig(config)
+	}
+	if cfg.ConnectorTokenSecret != "" {
+		opt.WithConnectorTokenSecret(cfg.ConnectorTokenSecret)
+	}
+	if cfg.StunTimeoutNs != nil {
+		opt.WithStunTimeout(time.Duration(*cfg.StunTimeoutNs))
+	}
+	if cfg.DirectProbeBackoffBaseNs != nil {
+		opt.WithDirectProbeBackoffBase(time.Duration(*cfg.DirectProbeBackoffBaseNs))
+	}
+	if cfg.DirectQUICHandshakeTimeoutNs != nil {
+		opt.WithDirectQUICHandshakeTimeout(time.Duration(*cfg.DirectQUICHandshakeTimeoutNs))
+	}
+	if len(cfg.EntryAccessControl) > 0 {
 		ac, err := toAccessControl(cfg.EntryAccessControl)
 		if err != nil {
 			return errStr(err)
 		}
 		opt.WithEntryAccessControl(ac)
 	}
-	if len(cfg.DialAccessControl) != 0 {
+	if len(cfg.DialAccessControl) > 0 {
 		ac, err := toAccessControl(cfg.DialAccessControl)
 		if err != nil {
 			return errStr(err)
 		}
 		opt.WithDialAccessControl(ac)
 	}
-
 	cli := linksocks.NewLinkSocksClient(C.GoString(token), opt)
 	h := newClientHandle(cli)
 	*out = C.uint64_t(h)
@@ -745,6 +953,19 @@ func linksocks_client_close(h C.uint64_t) *C.char {
 
 //export linksocks_client_add_connector
 func linksocks_client_add_connector(h C.uint64_t, token *C.char) *C.char {
+	var result *C.char
+	if err := linksocks_client_add_connector_checked(h, token, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_client_add_connector_checked
+func linksocks_client_add_connector_checked(h C.uint64_t, token *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	cli, err := getClient(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -753,7 +974,26 @@ func linksocks_client_add_connector(h C.uint64_t, token *C.char) *C.char {
 	if err != nil {
 		return errStr(err)
 	}
-	return cstr(tok)
+	*out = cstr(tok)
+	return nil
+}
+
+//export linksocks_client_add_connector_secret_checked
+func linksocks_client_add_connector_secret_checked(h C.uint64_t, secret *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
+	cli, err := getClient(handle(h))
+	if err != nil {
+		return errStr(err)
+	}
+	value, err := cli.AddConnectorSecret(C.GoString(secret))
+	if err != nil {
+		return errStr(err)
+	}
+	*out = cstr(value)
+	return nil
 }
 
 //export linksocks_client_remove_connector
@@ -776,6 +1016,19 @@ func linksocks_client_data_path(h C.uint64_t) *C.char {
 
 //export linksocks_client_channel_path
 func linksocks_client_channel_path(h C.uint64_t, channelID *C.char) *C.char {
+	var result *C.char
+	if err := linksocks_client_channel_path_checked(h, channelID, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_client_channel_path_checked
+func linksocks_client_channel_path_checked(h C.uint64_t, channelID *C.char, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	cli, err := getClient(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -784,7 +1037,37 @@ func linksocks_client_channel_path(h C.uint64_t, channelID *C.char) *C.char {
 	if err != nil {
 		return errStr(err)
 	}
-	return cstr(cli.ChannelPath(id))
+	*out = cstr(cli.ChannelPath(id))
+	return nil
+}
+
+//export linksocks_client_is_connected
+func linksocks_client_is_connected(h C.uint64_t, out *C.int) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	cli, err := getClient(handle(h))
+	if err != nil {
+		return errStr(err)
+	}
+	*out = 0
+	if cli.IsServerConnected() {
+		*out = 1
+	}
+	return nil
+}
+
+//export linksocks_client_socks_port
+func linksocks_client_socks_port(h C.uint64_t, out *C.int) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	cli, err := getClient(handle(h))
+	if err != nil {
+		return errStr(err)
+	}
+	*out = C.int(cli.GetSocksPort())
+	return nil
 }
 
 //export linksocks_client_server_token
@@ -857,15 +1140,18 @@ func linksocks_web_new(cfgJSON *C.char, out *C.uint64_t) *C.char {
 		return errStr(errors.New("config is nil"))
 	}
 	var cfg struct {
-		URL              string   `json:"url"`
-		Token            string   `json:"token"`
-		HostPrefix       string   `json:"host_prefix"`
-		ErrorPage        string   `json:"error_page"`
-		Backends         []string `json:"backends"`
-		Insecure         bool     `json:"insecure"`
-		NoReconnect      bool     `json:"no_reconnect"`
-		ReconnectDelayNs int64    `json:"reconnect_delay_ns"`
-		LoggerID         string   `json:"logger_id"`
+		URL               string   `json:"url"`
+		Token             string   `json:"token"`
+		HostPrefix        string   `json:"host_prefix"`
+		ErrorPage         string   `json:"error_page"`
+		Backends          []string `json:"backends"`
+		Insecure          bool     `json:"insecure"`
+		NoReconnect       bool     `json:"no_reconnect"`
+		ReconnectDelayNs  int64    `json:"reconnect_delay_ns"`
+		ECH               string   `json:"ech"`
+		ECHConfig         string   `json:"ech_config"`
+		LoggerID          string   `json:"logger_id"`
+		NotifyHostUpdates bool     `json:"notify_host_updates"`
 	}
 	if err := json.Unmarshal([]byte(C.GoString(cfgJSON)), &cfg); err != nil {
 		return errStr(err)
@@ -873,27 +1159,33 @@ func linksocks_web_new(cfgJSON *C.char, out *C.uint64_t) *C.char {
 	if len(cfg.Backends) == 0 {
 		return errStr(errors.New("at least one backend is required"))
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	w := &webHandle{
-		cancel:     cancel,
-		done:       make(chan struct{}),
-		registered: make(chan struct{}),
+	var echMode string
+	if cfg.ECH != "" {
+		mode, err := linksocks.ParseECHMode(cfg.ECH)
+		if err != nil {
+			return errStr(err)
+		}
+		echMode = mode
 	}
+	var echConfig []byte
+	if cfg.ECHConfig != "" {
+		config, err := linksocks.ParseECHConfig(cfg.ECHConfig)
+		if err != nil {
+			return errStr(err)
+		}
+		echConfig = config
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &webHandle{cancel: cancel, done: make(chan struct{}), registered: make(chan struct{}), hostUpdateSignal: make(chan struct{}, 1), notifyHostUpdates: cfg.NotifyHostUpdates}
 	h := newWebHandle(w)
-
 	go func() {
 		err := linksocks.RunWeb(ctx, linksocks.WebOption{
-			URL:            cfg.URL,
-			Token:          cfg.Token,
-			HostPrefix:     cfg.HostPrefix,
-			ErrorPage:      cfg.ErrorPage,
-			Backends:       cfg.Backends,
-			Insecure:       cfg.Insecure,
-			NoReconnect:    cfg.NoReconnect,
+			URL: cfg.URL, Token: cfg.Token, HostPrefix: cfg.HostPrefix,
+			ErrorPage: cfg.ErrorPage, Backends: cfg.Backends,
+			Insecure: cfg.Insecure, NoReconnect: cfg.NoReconnect,
+			ECH: echMode, ECHConfig: echConfig,
 			ReconnectDelay: time.Duration(cfg.ReconnectDelayNs),
-			Logger:         linksocks.NewLoggerWithID(cfg.LoggerID),
-			OnRegistered:   w.setHost,
+			Logger:         linksocks.NewLoggerWithID(cfg.LoggerID), OnRegistered: w.setHost,
 		})
 		if ctx.Err() != nil {
 			err = nil
@@ -903,13 +1195,23 @@ func linksocks_web_new(cfgJSON *C.char, out *C.uint64_t) *C.char {
 		w.mu.Unlock()
 		close(w.done)
 	}()
-
 	*out = C.uint64_t(h)
 	return nil
 }
-
-//export linksocks_web_wait_registered
 func linksocks_web_wait_registered(h C.uint64_t, timeoutMs C.int64_t) *C.char {
+	var result *C.char
+	if err := linksocks_web_wait_registered_checked(h, timeoutMs, &result); err != nil {
+		return err
+	}
+	return result
+}
+
+//export linksocks_web_wait_registered_checked
+func linksocks_web_wait_registered_checked(h C.uint64_t, timeoutMs C.int64_t, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
 	w, err := getWeb(handle(h))
 	if err != nil {
 		return errStr(err)
@@ -925,7 +1227,8 @@ func linksocks_web_wait_registered(h C.uint64_t, timeoutMs C.int64_t) *C.char {
 		w.mu.Lock()
 		host := w.host
 		w.mu.Unlock()
-		return cstr(host)
+		*out = cstr(host)
+		return nil
 	case <-w.done:
 		w.mu.Lock()
 		err := w.err
@@ -937,6 +1240,24 @@ func linksocks_web_wait_registered(h C.uint64_t, timeoutMs C.int64_t) *C.char {
 	case <-timeout:
 		return errStr(fmt.Errorf("timed out waiting for web registration after %dms", int64(timeoutMs)))
 	}
+}
+
+//export linksocks_web_wait_host_update_checked
+func linksocks_web_wait_host_update_checked(h C.uint64_t, timeoutMs C.int64_t, out **C.char) *C.char {
+	if out == nil {
+		return errStr(errors.New("out is nil"))
+	}
+	*out = nil
+	w, err := getWeb(handle(h))
+	if err != nil {
+		return errStr(err)
+	}
+	host, err := w.waitHostUpdate(time.Duration(timeoutMs) * time.Millisecond)
+	if err != nil {
+		return errStr(err)
+	}
+	*out = cstr(host)
+	return nil
 }
 
 //export linksocks_web_host

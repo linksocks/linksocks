@@ -144,31 +144,28 @@ async def async_assert_udp_connection(udp_server, socks_port=None, socks_auth=No
     """Helper function to async connect to the local udp echo server with or without proxy"""
     host, port = parse_host_port(udp_server)
 
-    # Determine address family
-    try:
-        socket.inet_aton(host)
-        family = socket.AF_INET
-    except OSError:
+    if not socks_port:
         try:
-            socket.inet_pton(socket.AF_INET6, host)
-            family = socket.AF_INET6
+            socket.inet_aton(host)
+            family = socket.AF_INET
         except OSError:
-            # Hostname - resolve to determine family, prefer IPv4 for CI stability
             try:
-                # Try IPv4 first for better CI compatibility
-                addr_info = socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM)
-                if addr_info:
-                    family = socket.AF_INET
-                else:
-                    # Fall back to IPv6 if IPv4 is not available
-                    addr_info = socket.getaddrinfo(host, port, family=socket.AF_INET6, type=socket.SOCK_DGRAM)
+                socket.inet_pton(socket.AF_INET6, host)
+                family = socket.AF_INET6
+            except OSError:
+                try:
+                    addr_info = socket.getaddrinfo(
+                        host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM
+                    )
                     if addr_info:
-                        family = socket.AF_INET6
+                        family = socket.AF_INET
                     else:
-                        family = socket.AF_INET  # Default to IPv4
-            except socket.gaierror:
-                family = socket.AF_INET  # Default to IPv4 if resolution fails
-
+                        addr_info = socket.getaddrinfo(
+                            host, port, family=socket.AF_INET6, type=socket.SOCK_DGRAM
+                        )
+                        family = socket.AF_INET6 if addr_info else socket.AF_INET
+                except socket.gaierror:
+                    family = socket.AF_INET
     loop = asyncio.get_event_loop()
 
     def _recv_exact(sock_obj: socket.socket, nbytes: int) -> asyncio.Future:
@@ -233,7 +230,6 @@ async def async_assert_udp_connection(udp_server, socks_port=None, socks_auth=No
 
     relay_host: Optional[str] = None
     relay_port: Optional[int] = None
-    relay_family = family
 
     if socks_port:
         # Create TCP socket for SOCKS5 negotiation
@@ -351,67 +347,29 @@ async def async_assert_udp_connection(udp_server, socks_port=None, socks_auth=No
             for _ in range(total_attempts):
                 try:
                     if socks_port:
-                        # Build SOCKS5 UDP request header for IPv4 or IPv6
-                        # For SOCKS5, we need to resolve hostnames to IP addresses
-                        resolved_host = host
                         try:
-                            # Try IPv4 address first
-                            socket.inet_aton(host)
-                            # IPv4 address
-                            udp_header = struct.pack(
-                                "!BBBB4sH",
-                                0,  # RSV
-                                0,  # FRAG
-                                0,  # Reserved
-                                0x01,  # ATYP (IPv4)
-                                socket.inet_aton(host),  # IPv4 address
-                                port,  # Port
-                            )
+                            ipv4_bytes = socket.inet_aton(host)
                         except OSError:
                             try:
-                                # Try IPv6 address
                                 ipv6_bytes = socket.inet_pton(socket.AF_INET6, host)
-                                udp_header = struct.pack(
-                                    "!BBBB16sH",
-                                    0,  # RSV
-                                    0,  # FRAG
-                                    0,  # Reserved
-                                    0x04,  # ATYP (IPv6)
-                                    ipv6_bytes,  # IPv6 address (16 bytes)
-                                    port,  # Port
-                                )
                             except OSError:
-                                # Hostname - resolve it to IP
-                                try:
-                                    addr_info = socket.getaddrinfo(host, port, family=family, type=socket.SOCK_DGRAM)
-                                    if addr_info:
-                                        resolved_host = addr_info[0][4][0]  # Extract IP address
-                                        if family == socket.AF_INET:
-                                            udp_header = struct.pack(
-                                                "!BBBB4sH",
-                                                0,  # RSV
-                                                0,  # FRAG
-                                                0,  # Reserved
-                                                0x01,  # ATYP (IPv4)
-                                                socket.inet_aton(resolved_host),  # IPv4 address
-                                                port,  # Port
-                                            )
-                                        else:  # IPv6
-                                            ipv6_bytes = socket.inet_pton(socket.AF_INET6, resolved_host)
-                                            udp_header = struct.pack(
-                                                "!BBBB16sH",
-                                                0,  # RSV
-                                                0,  # FRAG
-                                                0,  # Reserved
-                                                0x04,  # ATYP (IPv6)
-                                                ipv6_bytes,  # IPv6 address (16 bytes)
-                                                port,  # Port
-                                            )
-                                    else:
-                                        raise ValueError(f"Could not resolve hostname: {host}")
-                                except socket.gaierror as e:
-                                    raise ValueError(f"Could not resolve hostname {host}: {e}")
-                        
+                                domain = host.encode("idna")
+                                if not domain or len(domain) > 255:
+                                    raise ValueError(f"Invalid SOCKS5 domain name: {host}")
+                                udp_header = (
+                                    struct.pack("!BBBBB", 0, 0, 0, 0x03, len(domain))
+                                    + domain
+                                    + struct.pack("!H", port)
+                                )
+                            else:
+                                udp_header = struct.pack(
+                                    "!BBBB16sH", 0, 0, 0, 0x04, ipv6_bytes, port
+                                )
+                        else:
+                            udp_header = struct.pack(
+                                "!BBBB4sH", 0, 0, 0, 0x01, ipv4_bytes, port
+                            )
+
                         # Send to UDP relay (match family of TCP peer)
                         target_host = relay_host if relay_host is not None else "127.0.0.1"
                         target_port = relay_port if relay_port is not None else 0

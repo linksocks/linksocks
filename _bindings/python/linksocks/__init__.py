@@ -1,10 +1,10 @@
 """linksocks: SOCKS5 over WebSocket proxy library."""
 
-__version__ = "1.14.5"
+__version__ = "1.15.0"
 
 from ._server import Server
 from ._client import Client
 from ._web import Web
-from ._base import AccessRule, ReverseTokenResult, set_log_level
+from ._base import AccessControl, AccessRule, PortPool, ReverseTokenOptions, ReverseTokenResult, set_log_level
 
-__all__ = ["Server", "Client", "Web", "AccessRule", "ReverseTokenResult", "set_log_level"]
+__all__ = ["Server", "Client", "Web", "AccessControl", "AccessRule", "PortPool", "ReverseTokenOptions", "ReverseTokenResult", "set_log_level"]

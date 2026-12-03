@@ -6,6 +6,8 @@ This module contains shared functionality used by Server and Client classes.
 from __future__ import annotations
 
 import json
+import random
+import base64
 import logging
 import threading
 import time
@@ -99,9 +101,67 @@ class AccessRule:
 
     Typical usage: ``entry_access_control=[AccessRule(addrs=[...], ports=[22, (90, 150)])]``
     """
+    addrs: List[str] = field(default_factory=list)
+    ports: List[Union[int, Tuple[int, int], List[int]]] = field(default_factory=list)
 
-    addrs: List[str]
-    ports: List[Union[int, Tuple[int, int]]] = field(default_factory=list)
+@dataclass
+class ReverseTokenOptions:
+    token: Optional[str] = None
+    port: Optional[int] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    allow_manage_connector: Optional[bool] = None
+    rules: Optional[Union[List[AccessRule], "AccessControl"]] = None
+
+
+@dataclass(frozen=True)
+class PortPool:
+    """Thread-safe port allocator matching the Go PortPool API."""
+
+    ports: Tuple[int, ...]
+    _used_ports: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def __init__(self, ports: List[int]):
+        values = tuple(int(port) for port in ports)
+        if any(port < 1 or port > 65535 for port in values):
+            raise ValueError("port pool entries must be between 1 and 65535")
+        if len(set(values)) != len(values):
+            raise ValueError("port pool entries must be unique")
+        object.__setattr__(self, "ports", values)
+        object.__setattr__(self, "_used_ports", set())
+        object.__setattr__(self, "_lock", threading.Lock())
+
+    @classmethod
+    def from_range(cls, start: int, end: int) -> "PortPool":
+        if start < 1 or end > 65535 or end < start:
+            raise ValueError("invalid port pool range")
+        return cls(list(range(start, end + 1)))
+
+    def get(self, requested_port: int = 0) -> int:
+        requested_port = int(requested_port)
+        if requested_port < 0 or requested_port > 65535:
+            return 0
+        with self._lock:
+            if requested_port:
+                if requested_port in self._used_ports:
+                    return 0
+                self._used_ports.add(requested_port)
+                return requested_port
+            if not self.ports:
+                return 0
+            start = random.randrange(len(self.ports))
+            for offset in range(len(self.ports)):
+                port = self.ports[(start + offset) % len(self.ports)]
+                if port not in self._used_ports:
+                    self._used_ports.add(port)
+                    return port
+            return 0
+
+    def put(self, port: int) -> None:
+        with self._lock:
+            self._used_ports.discard(int(port))
+
 
 
 def _access_rules_to_dicts(rules: List[AccessRule]) -> List[Dict[str, Any]]:
@@ -153,8 +213,9 @@ class _FFIServerOption:
     def WithSocksWaitClient(self, v: bool) -> None:
         self._cfg[_json_key("socks_wait_client")] = bool(v)
 
-    def WithPortPool(self, _v: Any) -> None:
-        raise NotImplementedError("port_pool is not supported by the cffi backend")
+    def WithPortPool(self, value: Optional[PortPool]) -> None:
+        if value is not None:
+            self._cfg[_json_key("port_pool")] = list(value.ports)
 
     def WithBufferSize(self, v: int) -> None:
         self._cfg[_json_key("buffer_size")] = int(v)
@@ -171,14 +232,38 @@ class _FFIServerOption:
     def WithConnectTimeout(self, v: int) -> None:
         self._cfg[_json_key("connect_timeout_ns")] = int(v)
 
+    def WithTransportGrace(self, v: int) -> None:
+        self._cfg[_json_key("transport_grace_ns")] = int(v)
+
+
     def WithConnectorWait(self, v: int) -> None:
         self._cfg[_json_key("connector_wait_ns")] = int(v)
+
+    def WithPingInterval(self, v: int) -> None:
+        self._cfg[_json_key("ping_interval_ns")] = int(v)
+
 
     def WithFastOpen(self, v: bool) -> None:
         self._cfg[_json_key("fast_open")] = bool(v)
 
     def WithUpstreamProxy(self, v: str) -> None:
         self._cfg[_json_key("upstream_proxy")] = v
+
+    def WithUpstreamProxyType(self, v: str) -> None:
+        self._cfg[_json_key("upstream_proxy_type")] = str(v)
+
+    def WithDirectEnable(self, v: bool) -> None:
+        self._cfg[_json_key("direct_enable")] = bool(v)
+
+    def WithDirectRendezvousUDP(self, v: bool) -> None:
+        self._cfg[_json_key("direct_rendezvous_udp")] = bool(v)
+
+    def WithDirectRendezvousHost(self, v: str) -> None:
+        self._cfg[_json_key("direct_rendezvous_host")] = v
+
+    def WithDirectRendezvousPort(self, v: int) -> None:
+        self._cfg[_json_key("direct_rendezvous_port")] = int(v)
+
 
     def WithUpstreamAuth(self, username: str, password: str) -> None:
         self._cfg[_json_key("upstream_username")] = username
@@ -231,6 +316,10 @@ class _FFIClientOption:
     def WithReconnect(self, v: bool) -> None:
         self._cfg[_json_key("reconnect")] = bool(v)
 
+    def WithRetryAuthFailure(self, v: bool) -> None:
+        self._cfg[_json_key("retry_auth_failure")] = bool(v)
+
+
     def WithReconnectDelay(self, v: int) -> None:
         self._cfg[_json_key("reconnect_delay_ns")] = int(v)
 
@@ -242,6 +331,12 @@ class _FFIClientOption:
 
     def WithConnectTimeout(self, v: int) -> None:
         self._cfg[_json_key("connect_timeout_ns")] = int(v)
+    def WithTransportGrace(self, v: int) -> None:
+        self._cfg[_json_key("transport_grace_ns")] = int(v)
+
+    def WithChannelCleanupDelay(self, v: int) -> None:
+        self._cfg[_json_key("channel_cleanup_delay_ns")] = int(v)
+
 
     def WithThreads(self, v: int) -> None:
         self._cfg[_json_key("threads")] = int(v)
@@ -252,6 +347,10 @@ class _FFIClientOption:
     def WithUpstreamProxy(self, v: str) -> None:
         self._cfg[_json_key("upstream_proxy")] = v
 
+    def WithUpstreamProxyType(self, v: str) -> None:
+        self._cfg[_json_key("upstream_proxy_type")] = str(v)
+
+
     def WithUpstreamAuth(self, username: str, password: str) -> None:
         self._cfg[_json_key("upstream_username")] = username
         self._cfg[_json_key("upstream_password")] = password
@@ -261,6 +360,27 @@ class _FFIClientOption:
 
     def WithProtocolVersion(self, v: str) -> None:
         self._cfg[_json_key("protocol_version")] = str(v)
+
+    def WithECH(self, v: str) -> None:
+        self._cfg[_json_key("ech")] = str(v)
+
+    def WithECHConfig(self, v: Union[str, bytes]) -> None:
+        self._cfg[_json_key("ech_config")] = (
+            base64.b64encode(v).decode("ascii") if isinstance(v, bytes) else str(v)
+        )
+
+    def WithConnectorTokenSecret(self, v: str) -> None:
+        self._cfg[_json_key("connector_token_secret")] = v
+
+    def WithStunTimeout(self, v: int) -> None:
+        self._cfg[_json_key("stun_timeout_ns")] = int(v)
+
+    def WithDirectProbeBackoffBase(self, v: int) -> None:
+        self._cfg[_json_key("direct_probe_backoff_base_ns")] = int(v)
+
+    def WithDirectQUICHandshakeTimeout(self, v: int) -> None:
+        self._cfg[_json_key("direct_quic_handshake_timeout_ns")] = int(v)
+
 
     def WithDirectMode(self, v: str) -> None:
         self._cfg[_json_key("direct_mode")] = str(v)
@@ -288,6 +408,7 @@ class _FFIClientOption:
 
     def WithDirectUPnPExtPort(self, v: int) -> None:
         self._cfg[_json_key("direct_upnp_external_port")] = int(v)
+
 
     def WithEntryAccessControl(self, rules: List[AccessRule]) -> None:
         self._cfg[_json_key("entry_access_control")] = _access_rules_to_dicts(rules)
@@ -346,11 +467,7 @@ class _FFIRawServer:
         return self._srv.add_forward_token_with_rules(token, _access_rules_to_dicts(rules))
 
     def AddConnectorTokenWithRules(self, connector: str, reverse_token: str, rules: List[AccessRule]) -> str:
-        return self._srv.add_connector_token_with_rules(
-            connector,
-            reverse_token,
-            _access_rules_to_dicts(rules),
-        )
+        return self._srv.add_connector_token_with_rules(connector, reverse_token, _access_rules_to_dicts(rules))
 
     def GetConnectorWaitCount(self, token: str) -> int:
         return self._srv.connector_wait_count(token)
@@ -369,8 +486,15 @@ class _FFIRawClient:
     def __init__(self, token: str, cfg: Dict[str, Any]):
         from linksocks_ffi import Client as FFIClient
 
-        self.SocksPort = cfg.get("socks_port")
         self._cli = FFIClient(token, cfg)
+
+    @property
+    def IsConnected(self) -> bool:
+        return self._cli.is_connected()
+
+    @property
+    def SocksPort(self) -> Optional[int]:
+        return self._cli.socks_port()
 
     def WaitReady(self, *, ctx: Any = None, timeout: int = 0) -> None:
         self._cli.wait_ready(int(timeout))
@@ -380,6 +504,9 @@ class _FFIRawClient:
 
     def AddConnector(self, token: str) -> str:
         return self._cli.add_connector(token)
+
+    def AddConnectorSecret(self, secret: str) -> str:
+        return self._cli.add_connector_secret(secret)
 
     def RemoveConnector(self, token: str) -> None:
         self._cli.remove_connector(token)
@@ -426,6 +553,10 @@ class _FFIBackend:
 
     def DefaultReverseTokenOptions(self) -> Any:
         return _FFIReverseTokenOptions()
+    def NewAccessControl(self, rules: List[AccessRule]) -> Any:
+        from linksocks_ffi._lib import AccessControl as FFIAccessControl
+        return FFIAccessControl(_access_rules_to_dicts(rules))
+
 
     def NewLinkSocksServer(self, opt: Any) -> Any:
         return _FFIRawServer(opt.to_cfg())
@@ -448,32 +579,65 @@ class _FFIBackend:
             if not entries:
                 return []
             out: List[Any] = []
-            for e in entries:
-                if isinstance(e, dict):
+            for entry in entries:
+                if isinstance(entry, dict):
                     out.append({
-                        "LoggerID": e.get("LoggerID") or e.get("logger_id") or "",
-                        "Message": e.get("Message") or e.get("message") or "",
-                        "Time": e.get("Time") or e.get("time") or 0,
+                        "LoggerID": entry.get("LoggerID") or entry.get("logger_id") or "",
+                        "Message": entry.get("Message") or entry.get("message") or "",
+                        "Time": entry.get("Time") or entry.get("time") or 0,
                     })
             return out
         except Exception:
             time.sleep(max(int(ms), 1) / 1000.0)
             return []
-
     def CancelLogWaiters(self) -> None:
         try:
-            _ffi_cancel_log_waiters()  # type: ignore[misc]
+            _ffi_cancel_log_waiters()
         except Exception:
-            return None
+            pass
 
-    def Second(self) -> int:
-        return int(_ffi_seconds())  # type: ignore[misc]
-
-    def ParseDuration(self, s: str) -> int:
-        return int(_ffi_parse_duration(s))  # type: ignore[misc]
+    def ParseDuration(self, value: str) -> int:
+        return int(_ffi_parse_duration(value))  # type: ignore[misc]
 
 
 backend = _FFIBackend()
+
+def _clone_access_rule(rule: AccessRule) -> AccessRule:
+    ports = [tuple(value) if isinstance(value, (tuple, list)) else int(value) for value in rule.ports]
+    return AccessRule(addrs=list(rule.addrs), ports=ports)
+
+
+class AccessControl:
+    """Immutable collection of destination allow rules with Go-equivalent matching."""
+
+    def __init__(self, rules: List[AccessRule]):
+        self._rules = tuple(_clone_access_rule(rule) for rule in rules)
+        self._raw = backend.NewAccessControl(list(self._rules))
+
+    @property
+    def rules(self) -> Tuple[AccessRule, ...]:
+        return tuple(_clone_access_rule(rule) for rule in self._rules)
+
+    def allow(self, host: str, port: int) -> bool:
+        return bool(self._raw.Allow(host, int(port)))
+
+    @property
+    def empty(self) -> bool:
+        return bool(self._raw.Empty())
+
+    def raw_rules(self) -> List[AccessRule]:
+        return [_clone_access_rule(rule) for rule in self._rules]
+
+
+def _access_rules(value: Optional[Union[List[AccessRule], AccessControl]]) -> List[AccessRule]:
+    if value is None:
+        return []
+    if isinstance(value, AccessControl):
+        return value.raw_rules()
+    return list(value)
+
+
+
 
 
 # Shared Go->Python log dispatcher
@@ -609,7 +773,12 @@ class _SnakePassthrough:
     """
 
     def __getattr__(self, name: str) -> Any:
-        raw = super().__getattribute__("_raw")  # type: ignore[attr-defined]
+        try:
+            raw_getter = super().__getattribute__("_get_raw")
+        except AttributeError:
+            raw = super().__getattribute__("_raw")  # type: ignore[attr-defined]
+        else:
+            raw = raw_getter()
         camel = _snake_to_camel(name)
         try:
             return getattr(raw, camel)

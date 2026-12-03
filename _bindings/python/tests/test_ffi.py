@@ -217,8 +217,10 @@ def test_ffi_server_user_api():
         assert forward_token == "forward"
 
         reverse_token = server.add_reverse_token({"token": "reverse"}).token
-        connector_token = server.add_connector_token_with_rules("connector", reverse_token, rules)
-        assert connector_token == "connector"
+        with pytest.raises(_ffi.LinkSocksError, match="connector tokens do not support access rules"):
+            server.add_connector_token_with_rules("connector", reverse_token, rules)
+        assert server.add_connector_token_with_rules("connector", reverse_token, []) == "connector"
+        assert server.add_connector_token("ordinary-connector", reverse_token) == "ordinary-connector"
 
         assert server.connector_wait_count(reverse_token) == 0
         assert server.client_count() == 0
@@ -364,7 +366,22 @@ def test_udp_reverse_proxy_v6(udp_server_v6):
     return asyncio.run(asyncio.wait_for(_main(), 30))
 
 
-def test_udp_forward_proxy_domain(udp_server_domain):
+def _forbid_localhost_dns(monkeypatch):
+    import socket
+
+    original_getaddrinfo = socket.getaddrinfo
+
+    def fail_localhost_lookup(host, *args, **kwargs):
+        if host == "localhost":
+            raise AssertionError("SOCKS5 client must forward domain names without local DNS")
+        return original_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_localhost_lookup)
+
+
+def test_udp_forward_proxy_domain(udp_server_domain, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
+
     async def _main():
         ws_port = get_free_port()
         async with forward_server(ws_port=ws_port) as (_srv, _ws_port, token):
@@ -374,16 +391,40 @@ def test_udp_forward_proxy_domain(udp_server_domain):
     return asyncio.run(asyncio.wait_for(_main(), 30))
 
 
-def test_udp_reverse_proxy_domain(udp_server_domain):
+def test_udp_reverse_proxy_domain(udp_server_domain, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
+
     async def _main():
         async with reverse_proxy() as (_srv, _cli, socks_port):
             await async_assert_udp_connection(udp_server_domain, socks_port)
 
     return asyncio.run(asyncio.wait_for(_main(), 30))
 
+def test_tcp_forward_proxy_domain(website, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
+    target = website.replace("127.0.0.1", "localhost", 1)
+
+    async def _main():
+        ws_port = get_free_port()
+        async with forward_server(ws_port=ws_port) as (_srv, _ws_port, token):
+            async with forward_client(ws_port, token) as (_cli, socks_port):
+                await asyncio.to_thread(assert_web_connection, target, socks_port)
+
+    return asyncio.run(asyncio.wait_for(_main(), 30))
+
+
+def test_tcp_reverse_proxy_domain(website, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
+    target = website.replace("127.0.0.1", "localhost", 1)
+
+    async def _main():
+        async with reverse_proxy() as (_srv, _cli, socks_port):
+            await asyncio.to_thread(assert_web_connection, target, socks_port)
+
+    return asyncio.run(asyncio.wait_for(_main(), 30))
+
 
 # ==================== Connector ====================
-
 
 @contextlib.asynccontextmanager
 async def reverse_server_with_connector(

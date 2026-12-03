@@ -405,50 +405,61 @@ def test_udp_reverse_proxy_v6(caplog, udp_server_v6):
     return asyncio.run(asyncio.wait_for(_main(), 30))
 
 
-def test_udp_forward_proxy_domain(caplog, udp_server_domain):
-    """Test UDP through forward proxy using domain name"""
+def _forbid_localhost_dns(monkeypatch):
+    import socket
+
+    original_getaddrinfo = socket.getaddrinfo
+
+    def fail_localhost_lookup(host, *args, **kwargs):
+        if host == "localhost":
+            raise AssertionError("SOCKS5 client must forward domain names without local DNS")
+        return original_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_localhost_lookup)
+
+
+def test_udp_forward_proxy_domain(caplog, udp_server_domain, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
 
     async def _main():
-        # Check localhost resolution first
-        import socket
-
-        try:
-            addrs = socket.getaddrinfo("localhost", None, socket.AF_UNSPEC)
-            if not addrs:
-                pytest.skip("localhost resolution failed")
-
-            # Use the server regardless of localhost resolution preference
-            async with forward_proxy() as (server, client, socks_port):
-                await async_assert_udp_connection(udp_server_domain, socks_port)
-        except socket.gaierror:
-            pytest.skip("localhost resolution not available")
+        async with forward_proxy() as (server, client, socks_port):
+            await async_assert_udp_connection(udp_server_domain, socks_port)
 
     return asyncio.run(asyncio.wait_for(_main(), 30))
 
 
-def test_udp_reverse_proxy_domain(caplog, udp_server_domain):
-    """Test UDP through reverse proxy using domain name"""
+def test_udp_reverse_proxy_domain(caplog, udp_server_domain, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
 
     async def _main():
-        # Check localhost resolution first
-        import socket
+        async with reverse_proxy() as (server, client, socks_port):
+            await async_assert_udp_connection(udp_server_domain, socks_port)
 
-        try:
-            addrs = socket.getaddrinfo("localhost", None, socket.AF_UNSPEC)
-            if not addrs:
-                pytest.skip("localhost resolution failed")
+    return asyncio.run(asyncio.wait_for(_main(), 30))
 
-            # Use the server regardless of localhost resolution preference
-            async with reverse_proxy() as (server, client, socks_port):
-                await async_assert_udp_connection(udp_server_domain, socks_port)
-        except socket.gaierror:
-            pytest.skip("localhost resolution not available")
+def test_tcp_forward_proxy_domain(website, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
+    target = website.replace("127.0.0.1", "localhost", 1)
+
+    async def _main():
+        async with forward_proxy() as (server, client, socks_port):
+            await asyncio.to_thread(assert_web_connection, target, socks_port)
+
+    return asyncio.run(asyncio.wait_for(_main(), 30))
+
+
+def test_tcp_reverse_proxy_domain(website, monkeypatch):
+    _forbid_localhost_dns(monkeypatch)
+    target = website.replace("127.0.0.1", "localhost", 1)
+
+    async def _main():
+        async with reverse_proxy() as (server, client, socks_port):
+            await asyncio.to_thread(assert_web_connection, target, socks_port)
 
     return asyncio.run(asyncio.wait_for(_main(), 30))
 
 
 # ==================== Proxy Authentication Tests ====================
-
 
 @contextlib.asynccontextmanager
 async def reverse_server_with_auth(
