@@ -121,13 +121,16 @@ func startEndpointTestDNS(t *testing.T) *net.UDPConn {
 				Questions: request.Questions,
 			}
 			for _, question := range request.Questions {
-				if question.Type != dnsmessage.TypeA {
-					continue
-				}
-				for _, ip := range [][4]byte{{127, 0, 0, 1}, {127, 0, 0, 2}} {
+				switch question.Type {
+				case dnsmessage.TypeA:
 					response.Answers = append(response.Answers, dnsmessage.Resource{
 						Header: dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 30},
-						Body:   &dnsmessage.AResource{A: ip},
+						Body:   &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}},
+					})
+				case dnsmessage.TypeAAAA:
+					response.Answers = append(response.Answers, dnsmessage.Resource{
+						Header: dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 30},
+						Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{15: 1}},
 					})
 				}
 			}
@@ -158,24 +161,20 @@ func TestTCPDialHonorsResolvedAccessRules(t *testing.T) {
 		},
 	}
 	const host = "endpoint-test.invalid"
+	allowed, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	port := allowed.Addr().(*net.TCPAddr).Port
+	target, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: port})
+	if err != nil {
+		_ = allowed.Close()
+		t.Skipf("IPv6 loopback is unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = target.Close() })
+	t.Cleanup(func() { _ = allowed.Close() })
+
 	resolved, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
 	require.NoError(t, err)
 	require.Len(t, resolved, 2)
-	var allowed, target *net.TCPListener
-	var port int
-	for attempt := 0; attempt < 32; attempt++ {
-		allowed, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		require.NoError(t, err)
-		port = allowed.Addr().(*net.TCPAddr).Port
-		target, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: port})
-		if err == nil {
-			break
-		}
-		_ = allowed.Close()
-	}
-	require.NoError(t, err, "reserve two local listeners on the same port")
-	t.Cleanup(func() { _ = target.Close() })
-	t.Cleanup(func() { _ = allowed.Close() })
 
 	server, url := newClientLifecycleServer(t)
 	token, err := server.AddForwardTokenWithRules("resolved-endpoint-test", []AccessRule{
@@ -204,9 +203,16 @@ func TestTCPDialHonorsResolvedAccessRules(t *testing.T) {
 	require.NoError(t, err)
 	_ = accepted.Close()
 	_ = conn.Close()
-	require.NoError(t, allowed.Close())
+	_ = allowed.Close()
 
 	conn, code = connect()
 	defer conn.Close()
 	require.NotEqual(t, byte(0), code, "connection must fail when the only permitted resolved address is unavailable")
+	_ = target.SetDeadline(time.Now().Add(100 * time.Millisecond))
+	if accepted, err := target.Accept(); err == nil {
+		_ = accepted.Close()
+		t.Fatal("connection reached a resolved address that access control denied")
+	} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+		t.Fatalf("accept on denied target: %v", err)
+	}
 }

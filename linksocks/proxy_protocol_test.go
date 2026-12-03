@@ -187,6 +187,55 @@ func TestProxyUpstreamHTTPPreservesTunnelBytes(t *testing.T) {
 	}
 }
 
+func TestHTTPProxyClientConnSupportsHalfClose(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	server, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	wrapped := &httpProxyClientConn{Conn: client, reader: client}
+	if _, err := wrapped.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeTCPWrite(wrapped); err != nil {
+		t.Fatalf("close HTTP proxy request write side: %v", err)
+	}
+
+	_ = server.SetReadDeadline(time.Now().Add(time.Second))
+	request, err := io.ReadAll(server)
+	if err != nil {
+		t.Fatalf("read request through half-close: %v", err)
+	}
+	if string(request) != "request" {
+		t.Fatalf("request = %q, want %q", request, "request")
+	}
+	if _, err := server.Write([]byte("response")); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = wrapped.SetReadDeadline(time.Now().Add(time.Second))
+	response := make([]byte, len("response"))
+	if _, err := io.ReadFull(wrapped, response); err != nil {
+		t.Fatalf("read response after half-close: %v", err)
+	}
+	if string(response) != "response" {
+		t.Fatalf("response = %q, want %q", response, "response")
+	}
+}
+
 func TestProxyUpstreamHandshakeTimeout(t *testing.T) {
 	for _, kind := range []string{"http", "socks5"} {
 		t.Run(kind, func(t *testing.T) {

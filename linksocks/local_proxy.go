@@ -543,6 +543,10 @@ func (c *httpProxyClientConn) Read(payload []byte) (int, error) {
 	return c.reader.Read(payload)
 }
 
+func (c *httpProxyClientConn) CloseWrite() error {
+	return closeTCPWrite(c.Conn)
+}
+
 func (r *Relay) waitForConnectSuccess(ctx context.Context, channelQueue <-chan BaseMessage, channelID uuid.UUID, targetHost string, targetPort int) error {
 	select {
 	case message := <-channelQueue:
