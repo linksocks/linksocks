@@ -141,7 +141,7 @@ srv := linksocks.NewLinkSocksServer(linksocks.DefaultServerOption().
 
 ## 按 token 的规则
 
-规则也可以绑定到单个 token。token 级规则对该 token **覆盖**对应的服务器级规则;存在时只检查 token 规则。
+只有服务器本身作为代理端点时，才支持按 token 配置访问规则。Reverse token 的入口规则覆盖服务器级入口规则；Forward token 的拨号规则与服务器级拨号规则同时生效。
 
 **Forward token** —— 服务器替该 token 拨号前执行:
 
@@ -151,19 +151,12 @@ token, err := srv.AddForwardTokenWithRules("my_token", []linksocks.AccessRule{
 })
 ```
 
-**Connector token** —— 服务器把该 connector 的请求转发给 reverse provider 前执行:
+**Connector token** 仅用于连接配对，中继服务器不保存或执行其目标地址规则。访问规则应配置在 connector 的代理入口和 provider 的实际网络出口，在中继、Direct QUIC 直连及 V2 加密通道中均按相同方式执行。
 
-```go
-token, err := srv.AddConnectorTokenWithRules("my_connector", "my_reverse_token", []linksocks.AccessRule{
-    {Addrs: []string{"10.0.0.0/8"}, Ports: []linksocks.PortSpec{linksocks.PortRange(8000, 9000)}},
-})
-```
+旧版 `AddConnectorTokenWithRules` 方法仅为兼容保留，规则列表必须为空。请改用 `AddConnectorToken`。仅管理 Connector、未开放本地代理入口的 Provider token 也不支持目标地址规则。
 
-::: warning 加密通道与服务端规则
-协议代 2 会在两端之间加密目标地址。forward token 的规则不受影响,因为那一侧的拨号由服务器自己完成,请求也是服务器解密的。connector token 的规则无法执行——转发器看不到目标地址——因此带规则的 token 使用协议代 2 连接时会在身份验证阶段被拒绝。需要转发器执行 connector 规则时,请把规则移到 provider 侧(拨号访问控制),或使用 `--protocol-version v1` 连接。
-:::
+**HTTP API** —— Forward token 和具有本地代理端口的 Reverse token 支持可选的 `rules` 字段:
 
-**HTTP API** —— 两种 token 类型都支持可选的 `rules` 字段:
 
 ```bash
 curl -X POST \
@@ -174,19 +167,6 @@ curl -X POST \
        "token": "my_token",
        "rules": [
          {"addrs": ["192.168.1.0/24"], "ports": [22]}
-       ]
-     }' \
-     http://localhost:8765/api/token
-
-curl -X POST \
-     -H "X-API-Key: your_secret_api_key" \
-     -H "Content-Type: application/json" \
-     -d '{
-       "type": "connector",
-       "token": "my_connector",
-       "reverse_token": "my_reverse_token",
-       "rules": [
-         {"addrs": ["10.0.0.0/8"], "ports": [[8000, 9000]]}
        ]
      }' \
      http://localhost:8765/api/token
@@ -202,7 +182,7 @@ Go 与 Python(`linksocks` pip 包)两种命令行均提供单个可重复的 `--
 | `linksocks connector` | connector | 入口(本地 SOCKS5/HTTP 端口) |
 | `linksocks client -r` / `linksocks provider` | provider | 拨号(出站连接前) |
 | `linksocks server`(forward 模式) | 拨号的服务器 | 拨号(服务器级) |
-| `linksocks server -r`(reverse 模式) | 中继服务器 | 按 token 入口(作用于 reverse token) |
+| `linksocks server -r`(reverse 模式) | 代理入口服务器 | 按 token 入口(作用于 reverse token) |
 
 ```bash
 linksocks server -u ws://localhost:9870 -r -p 1080 \
@@ -213,8 +193,8 @@ linksocks server -u ws://localhost:9870 -r -p 1080 \
 
 当服务器以 **API 服务器模式** 运行(带 `--api-key`)时,`--access-rule` 会被拒绝:服务器级全局规则必须通过 HTTP API 施加。此时存在两级规则:
 
-- **服务器级全局规则** —— 通过 `GET/PUT /api/config/access` 设置服务器级入口/出站规则(等价于 `WithEntryAccessControl` / `WithDialAccessControl`)。
-- **按 token / 按 key 的规则** —— 通过 `POST /api/token` 的 `rules` 字段,或使用携带默认规则的附加 API key(`ServerOption.WithAPIKeys`)创建令牌。
+- **服务器级端点规则** —— 通过 `GET/PUT /api/config/access` 配置服务器自身的入口/出站规则(等价于 `WithEntryAccessControl` / `WithDialAccessControl`)。
+- **按 token 的端点规则** —— 通过 `POST /api/token` 为 Forward token 或具有本地代理端口的 Reverse token 设置 `rules` 字段。API key 仅用于身份验证。
 
 详见[HTTP API 访问控制](/zh/guide/http-api#服务器级访问控制)。
 
@@ -222,9 +202,8 @@ linksocks server -u ws://localhost:9870 -r -p 1080 \
 
 | 位置 | 协议 | 响应 |
 |------|------|------|
-| 拨号侧(provider 出口 / forward 服务器) | TCP / UDP 连接 | SOCKS5 `0x04`(主机不可达) |
-| forward token 规则(服务器拨号) | TCP / UDP 连接 | SOCKS5 `0x04`(主机不可达) |
-| connector token 规则(服务器转发) | TCP / UDP 连接 | SOCKS5 `0x04`(主机不可达) |
+| 拨号侧(provider 出口 / forward 服务器) | TCP CONNECT | SOCKS5 `0x04`(主机不可达) |
+| 拨号侧(provider 出口 / forward 服务器) | UDP 数据包 | 数据包被静默丢弃 |
 | 本地代理入口 | SOCKS5 CONNECT | `0x02`(规则不允许该连接) |
 | 本地代理入口 | SOCKS5 UDP 数据包 | 数据包被静默丢弃 |
 | 本地代理入口 | HTTP CONNECT | `403 Forbidden` |

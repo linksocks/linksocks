@@ -4,7 +4,7 @@ LinkSocks 在 WebSocket 上使用自定义二进制消息协议。本页详细�
 
 ### 协议版本
 
-当前 Go 和 linksocks.js 的旧版协议版本为 `0x04`（主版本 0、子版本 4），端到端加密协议版本为 `0x21`（主版本 2、子版本 1）。
+当前 Go 协议版本：旧版协议代为 `0x05`（主版本 0、子版本 5），端到端加密协议代为 `0x22`（主版本 2、子版本 2）。`linksocks.js` 转发器仍使用旧版帧版本 `0x01`，尚未实现协议代 2 的密封通道。
 高 4 位表示主版本，低 4 位表示子版本。主版本不在支持范围内时拒绝消息；子版本不同时允许通信并告警。
 连接不会协商出一个双方共同使用的版本：双方各自声明自己使用的协议代，且不会静默降级。
 
@@ -28,12 +28,12 @@ LinkSocks 在 WebSocket 上使用自定义二进制消息协议。本页详细�
 
 协议代 2 的附加规则：
 
-- 客户端在连接查询串中声明协议代（`version=0x21`），转发器用该连接的协议代给自身消息打版本戳。
+- 客户端在连接查询串中声明协议代（`version=0x22`），转发器用该连接的协议代给自身消息打版本戳。
 - 连接中途不允许更换协议代；一旦发生，转发器会关闭该连接。
 - 协议代 2 支持直连模式：双方先用只含会话 ID 和 X25519 公钥的 `direct_capabilities` 帧公布密钥，再把候选地址、rendezvous 和探测状态放进用 ECDH 派生密钥加密的 `direct_sealed` 信封；转发器按角色转发信封，看不到对端地址。双方确定路径后，通道数据走用同一密钥认证的 QUIC，不再经过转发器。该认证与实际 QUIC/TLS 连接绑定（把 RFC 5705 exporter 混入握手的 MAC），因此中途分别终结两侧 QUIC 连接的中介无法转发认证证明去读取数据。双方还会各自上报直连通道归属哪个对端（`channel_bind`）：之后的续接会被路由到持有已拨号连接的那台机器，而不是重新随机选一台，这一点在同一个 token 有多个 provider 在线时尤其重要。协议代 2 的直连断开时，入口侧会为同一条通道在转发器上重新建一条密封会话（新的 `channel_open` 加 `XX` 握手，随后一条带 resume 标记的密封 `connect`，让对端沿用已经拨好的连接），再把失效通道上未确认的数据重放过去。两端从一开始就给数据编号，并丢弃已经消费过的数据，因此字节流只会恰好送达一次；数据报通道不在此列——它们本身允许乱序和丢失，不会被要求保持连续序号。密封通道永远不会退回明文转发器写入器，`direct-only` 客户端也永远不会经转发器续接：直连传输一旦失效，连接直接失败，而不会悄悄离开直连路径。
 - connector token 可以是 provider 与 connector 之间的共享秘密，而不只是一个转发器可见的凭据。此时 provider 只登记一个派生句柄（秘密经 `HKDF` 按 `relay-token-id` 标签派生），connector 用同一个句柄认证，转发器永远拿不到秘密本身；它存储和展示的句柄是单向的。建立在这种配对上的每条密封通道都会先在密文内交换一次双向 `channel_auth` 证明：双方各自证明自己持有由该秘密派生的密钥（`channel-auth-psk`），证明覆盖最终 Noise 握手哈希，因此一个在两侧分别终结传输的转发器无法伪造出能通过校验的证明。connector 在确认 provider 的证明之前不会发送目标地址（`connect`），responder 则用登记在该句柄下的密钥校验 connector 的证明；校验失败即关闭通道。直连模式的密钥材料也会混入同一个秘密，因此即使转发器中转了 X25519 交换，也派生不出探测和 QUIC 的密钥。转发器仍然看得到句柄（它按句柄路由会话），也可以拒绝或延迟流量，但无法冒充任何一端或读取通道内容。两端都必须按句柄语义派生；如果转发器或 provider 仍持有字面 token，connector 会报告不匹配，此时用 `--legacy-token` 恢复旧的凭据语义。
 - 网站发布继续使用旧协议代，因为转发器必须读取 HTTP；加密通道不参与转发器侧的通道迁移。
-- 提供方一侧的拨号访问控制仍然有效：在提供方（或 `client -r`）上使用 `--access-rule` 时，拨号方在解密后检查目标地址。服务端按 connector token 配置的规则无法在加密流量上执行，因此带规则的 token 使用协议代 2 连接时会被直接拒绝。
+- 目标地址访问控制由 Connector 的本地代理入口以及 Provider 解密后的出站拨号端执行。中继服务器不对 Connector 转发流量执行目标规则。端点访问控制不受传输路径影响。
 - 两端都必须支持协议代 2；协议代 2 的对端不会与旧协议代的对端配对传输通道数据，`--protocol-version v1` 可以让客户端保持旧协议代以便连接未升级的转发器。
 
 ## 消息类型
@@ -42,12 +42,12 @@ LinkSocks 在 WebSocket 上使用自定义二进制消息协议。本页详细�
 
 **AuthMessage**：客户端到服务器的初始身份验证
 ```
-Version(1) + Type(1) + TokenLen(1) + Token(N) + Reverse(1) + Instance(16)
+Version(1) + Type(1) + TokenLen(1) + Token(N) + Reverse(1) + Instance(16) + [Capabilities(4) if supported]
 ```
 
 **AuthResponseMessage**：服务器对身份验证的响应
 ```
-Version(1) + Type(1) + Success(1) + [ErrorLen(1) + Error(N) if !Success]
+Version(1) + Type(1) + Success(1) + [ErrorLen(1) + Error(N) if !Success] + [TokenLen(1) + Token(N) if token or capabilities are present] + [Capabilities(4) if negotiated]
 ```
 
 ### 连接管理
@@ -62,10 +62,12 @@ Version(1) + Type(1) + Protocol(1) + ChannelID(16) + [AddrLen(1) + Addr(N) + Por
 Version(1) + Type(1) + Success(1) + ChannelID(16) + [ErrorLen(1) + Error(N) if !Success]
 ```
 
-**DisconnectMessage**：请求关闭连接
+**DisconnectMessage**：请求关闭连接或单向 TCP 数据流
 ```
-Version(1) + Type(1) + ChannelID(16) + [ErrorLen(1) + Error(N) if error]
+Version(1) + Type(1) + ChannelID(16) + [ErrorLen(1) + Error(N) if error or CloseWrite] + [CloseWrite(1) if half-closing]
 ```
+
+`Capabilities` 是在身份验证阶段协商的位字段；服务器只返回客户端也声明支持的能力。`CapabilityTCPHalfClose` 允许对端区分单向 TCP 写入关闭与完整断开。启用后，`DisconnectMessage.CloseWrite` 只关闭接收端对应方向的写入，反向数据流仍可继续。未声明该能力的旧版本对端继续使用完整关闭行为。
 
 ### 数据传输
 

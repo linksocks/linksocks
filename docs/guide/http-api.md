@@ -41,11 +41,7 @@ All API requests require the `X-API-Key` header with your configured API key:
 X-API-Key: your_secret_api_key
 ```
 
-Additional API keys can be registered at server startup via
-`ServerOption.WithAPIKeys(map[string][]AccessRule)`. Every additional key may
-carry its own default destination rules: tokens created with that key without
-explicit `rules` inherit the key's rules. The primary `--api-key` key never
-carries rules.
+Additional API keys can be registered at server startup via `ServerOption.WithAPIKeys(keys ...string)`. All API keys authenticate only; they do not carry destination rules.
 
 ### Error Response
 
@@ -150,7 +146,7 @@ Returns server version and a list of all tokens with their types and active clie
   "port": 9870,
   "username": "socks_user",
   "password": "socks_pass",
-  "allow_manage_connector": true,
+  "allow_manage_connector": false,
   "rules": [
     {
       "addrs": ["192.168.1.0/24", "192.168.1.1-255"],
@@ -172,7 +168,7 @@ Returns server version and a list of all tokens with their types and active clie
 - `username` (optional): SOCKS5 authentication username
 - `password` (optional): SOCKS5 authentication password  
 - `allow_manage_connector` (optional): Allow clients to manage connector tokens (self-managed connectors)
-- `rules` (optional): Destination allow entries for the token's local proxy entry. Each entry pairs `addrs` (CIDRs, bare IPs, or IP ranges) with `ports` (single ports or `[start, end]` ranges); a destination is allowed when it matches at least one entry. See [Access Control](/guide/access-control) for details.
+- `rules` (optional): Destination allow entries for the token's local proxy entry. Cannot be combined with `allow_manage_connector: true`, which does not expose a local proxy port. See [Access Control](/guide/access-control) for details.
 
 **Response:**
 
@@ -192,13 +188,7 @@ Returns server version and a list of all tokens with their types and active clie
 {
   "type": "connector",
   "token": "my_connector_token",
-  "reverse_token": "associated_reverse_token",
-  "rules": [
-    {
-      "addrs": ["10.0.0.0/8"],
-      "ports": [[8000, 9000]]
-    }
-  ]
+  "reverse_token": "associated_reverse_token"
 }
 ```
 
@@ -207,7 +197,7 @@ Returns server version and a list of all tokens with their types and active clie
 - `type` (required): Must be "connector"
 - `token` (optional): Specific connector token, auto-generated if not provided
 - `reverse_token` (required): Associated reverse proxy token
-- `rules` (optional): Destination allow entries enforced by the server before forwarding a request from this connector to a reverse provider. See [Access Control](/guide/access-control) for details.
+Connector tokens do not accept destination rules. A nonempty `rules` field returns HTTP 400; configure access control on the connector entry or provider dial side instead.
 
 **Response:**
 
@@ -262,12 +252,7 @@ curl -X DELETE \
 
 ## Server-Wide Access Control
 
-`/api/config/access` reads and updates the server-wide **entry** and **dial**
-destination rules. These are the server-level defaults enforced on the server
-for any request that has no per-token override — the same rules you would set
-with the `WithEntryAccessControl` / `WithDialAccessControl` server options. In
-API server mode this is how you configure global restrictions, since the CLI's
-`--access-rule` is rejected there.
+/api/config/access reads and updates the server's own entry and dial destination rules. Entry rules are used when the server exposes a local proxy; dial rules are used when it connects to a destination. Neither is applied when the server only relays traffic between connectors and providers. Reverse-token entry rules override the global entry rules; forward-token dial rules apply together with global dial rules. In API server mode this is how you configure server endpoint restrictions.
 
 ### GET /api/config/access
 

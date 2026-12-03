@@ -141,7 +141,7 @@ srv := linksocks.NewLinkSocksServer(linksocks.DefaultServerOption().
 
 ## Per-Token Rules
 
-Rules can also be attached to individual tokens. A token-level rule **overrides** the corresponding server-wide rule for that token; when present, only the token rule is consulted.
+Rules may be attached to tokens only when the server itself acts as a proxy endpoint. Reverse-token entry rules override the server-wide entry rules; forward-token dial rules apply together with the server-wide dial rules.
 
 **Forward tokens** — enforced on the server right before it dials on behalf of that token:
 
@@ -151,25 +151,12 @@ token, err := srv.AddForwardTokenWithRules("my_token", []linksocks.AccessRule{
 })
 ```
 
-**Connector tokens** — enforced on the server when a request from that connector is forwarded to a reverse provider:
+**Connector tokens** only identify the pairing. The relay does not store or enforce destination rules for them. Configure entry rules on the connector and dial rules on the provider; the same rules apply over relay and direct QUIC transport, including encrypted generation-2 channels.
 
-```go
-token, err := srv.AddConnectorTokenWithRules("my_connector", "my_reverse_token", []linksocks.AccessRule{
-    {Addrs: []string{"10.0.0.0/8"}, Ports: []linksocks.PortSpec{linksocks.PortRange(8000, 9000)}},
-})
-```
+The legacy `AddConnectorTokenWithRules` method accepts only an empty rule list for compatibility. Use `AddConnectorToken` instead. Provider tokens that manage connectors without exposing a local proxy also reject destination rules.
 
-::: warning Encrypted channels and server-side rules
-Protocol generation 2 encrypts destinations between the two peers. A forward
-token's rules still apply, because the server itself performs that dial and
-decrypts the request. A connector token's rules cannot be applied — the relay
-never learns the destination — so a generation-2 connector is refused at
-authentication when its token carries rules. Move those rules to the provider
-(dial access control) or connect with `--protocol-version v1` when you need
-relay-enforced connector rules.
-:::
+**HTTP API** — forward tokens and reverse tokens with local proxy ports accept an optional `rules` field:
 
-**HTTP API** — both token types accept an optional `rules` field:
 
 ```bash
 curl -X POST \
@@ -180,19 +167,6 @@ curl -X POST \
        "token": "my_token",
        "rules": [
          {"addrs": ["192.168.1.0/24"], "ports": [22]}
-       ]
-     }' \
-     http://localhost:8765/api/token
-
-curl -X POST \
-     -H "X-API-Key: your_secret_api_key" \
-     -H "Content-Type: application/json" \
-     -d '{
-       "type": "connector",
-       "token": "my_connector",
-       "reverse_token": "my_reverse_token",
-       "rules": [
-         {"addrs": ["10.0.0.0/8"], "ports": [[8000, 9000]]}
        ]
      }' \
      http://localhost:8765/api/token
@@ -208,7 +182,7 @@ Both the Go and the Python (`linksocks` pip package) CLIs take a single repeatab
 | `linksocks connector` | connector | entry (local SOCKS5/HTTP port) |
 | `linksocks client -r` / `linksocks provider` | provider | dial (before outbound connect) |
 | `linksocks server` (forward mode) | dialing server | dial (server-wide) |
-| `linksocks server -r` (reverse mode) | relay server | per-token entry (applied to the reverse token) |
+| `linksocks server -r` (reverse mode) | proxy entry server | per-token entry (applied to the reverse token) |
 
 ```bash
 linksocks server -u ws://localhost:9870 -r -p 1080 \
@@ -219,8 +193,8 @@ linksocks server -u ws://localhost:9870 -r -p 1080 \
 
 When the server runs in **API server mode** (`--api-key`), `--access-rule` is rejected: server-wide rules must be configured through the HTTP API instead. Two tiers of rules are available in this mode:
 
-- **Server-wide rules** — set via `GET/PUT /api/config/access` (equivalent to `WithEntryAccessControl` / `WithDialAccessControl`).
-- **Per-token / per-key rules** — via the `rules` field of `POST /api/token`, or by registering an additional API key with default rules (`ServerOption.WithAPIKeys`).
+- **Server-wide endpoint rules** — set via `GET/PUT /api/config/access` (equivalent to `WithEntryAccessControl` / `WithDialAccessControl`); apply only to the server's own proxy entry and dial operations.
+- **Per-token endpoint rules** — via the `rules` field of `POST /api/token` for forward tokens and reverse tokens with local proxy ports. API keys authenticate only.
 
 See [HTTP API access control](/guide/http-api#server-wide-access-control).
 
@@ -228,9 +202,8 @@ See [HTTP API access control](/guide/http-api#server-wide-access-control).
 
 | Where | Protocol | Response |
 |-------|----------|----------|
-| Dial side (provider / forward server) | TCP / UDP connect | SOCKS5 `0x04` (host unreachable) |
-| Forward token rule (server dialing) | TCP / UDP connect | SOCKS5 `0x04` (host unreachable) |
-| Connector token rule (server forwarding) | TCP / UDP connect | SOCKS5 `0x04` (host unreachable) |
+| Dial side (provider / forward server) | TCP CONNECT | SOCKS5 `0x04` (host unreachable) |
+| Dial side (provider / forward server) | UDP datagram | Datagram silently dropped |
 | Local proxy entry | SOCKS5 CONNECT | `0x02` (connection not allowed by ruleset) |
 | Local proxy entry | SOCKS5 UDP datagram | Datagram silently dropped |
 | Local proxy entry | HTTP CONNECT | `403 Forbidden` |

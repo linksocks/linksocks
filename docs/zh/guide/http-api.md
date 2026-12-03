@@ -41,7 +41,7 @@ curl -X DELETE \
 X-API-Key: your_secret_api_key
 ```
 
-可在服务器启动时通过 `ServerOption.WithAPIKeys(map[string][]AccessRule)` 注册**附加 API 密钥**。每个附加密钥可绑定自己的默认目标规则：使用该密钥创建令牌且未显式指定 `rules` 时,令牌继承该密钥的规则。主 `--api-key` 密钥本身不携带规则。
+可在服务器启动时通过 `ServerOption.WithAPIKeys(keys ...string)` 注册附加 API 密钥。所有 API 密钥仅用于身份验证，不携带目标地址访问规则。
 
 ### 错误响应
 
@@ -146,7 +146,7 @@ X-API-Key: your_secret_api_key
   "port": 9870,
   "username": "socks_user",
   "password": "socks_pass",
-  "allow_manage_connector": true,
+  "allow_manage_connector": false,
   "rules": [
     {
       "addrs": ["192.168.1.0/24", "192.168.1.1-255"],
@@ -168,7 +168,7 @@ X-API-Key: your_secret_api_key
 - `username`（可选）：SOCKS5 身份验证用户名
 - `password`（可选）：SOCKS5 身份验证密码  
 - `allow_manage_connector`（可选）：允许客户端管理连接者令牌（自助连接者管理）
-- `rules`（可选）：该令牌本地代理入口的目标允许条目。每条条目将 `addrs`（CIDR、裸 IP 或 IP 范围）与 `ports`（单个端口或 `[start, end]` 范围）配对;目标命中至少一条条目即被允许。详见[访问控制](/zh/guide/access-control)。
+- `rules`（可选）：该令牌本地代理入口的目标允许条目。不可与 `allow_manage_connector: true` 同时配置，因为后者不开放本地代理端口。详见[访问控制](/zh/guide/access-control)。
 
 **响应：**
 
@@ -188,13 +188,7 @@ X-API-Key: your_secret_api_key
 {
   "type": "connector",
   "token": "my_connector_token",
-  "reverse_token": "associated_reverse_token",
-  "rules": [
-    {
-      "addrs": ["10.0.0.0/8"],
-      "ports": [[8000, 9000]]
-    }
-  ]
+  "reverse_token": "associated_reverse_token"
 }
 ```
 
@@ -203,7 +197,7 @@ X-API-Key: your_secret_api_key
 - `type`（必需）：必须是 "connector"
 - `token`（可选）：特定的连接者令牌，如果未提供则自动生成
 - `reverse_token`（必需）：关联的反向代理令牌
-- `rules`（可选）：目标允许条目，由服务器在把该连接者的请求转发给反向 provider 前执行。详见[访问控制](/zh/guide/access-control)。
+Connector token 不支持目标地址规则。传入非空 `rules` 字段时返回 HTTP 400，请在 Connector 入口或 Provider 出口配置访问控制。
 
 **响应：**
 
@@ -258,7 +252,7 @@ curl -X DELETE \
 
 ## 服务器级访问控制
 
-`/api/config/access` 读取和更新服务器级的**入口(entry)**与**出站(dial)**目标规则。这些是服务器上对任何未设置按 token 覆盖的请求执行的服务器级默认规则,等价于用 `WithEntryAccessControl` / `WithDialAccessControl` 服务器选项设置的内容。在 API 服务器模式下,这是配置全局限制的方式,因为该模式下 CLI 的 `--access-rule` 会被拒绝。
+`/api/config/access` 读取和更新服务器自身的入口(entry)与出站(dial)目标规则。服务器开放本地代理时执行入口规则，实际连接目标时执行出站规则；仅在 Connector 与 Provider 之间中继流量时不执行这些规则。Reverse token 的入口规则覆盖全局入口规则，Forward token 的拨号规则与全局拨号规则同时生效。
 
 ### GET /api/config/access
 

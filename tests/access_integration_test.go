@@ -299,112 +299,17 @@ func TestForwardTokenAccessControl(t *testing.T) {
 	}
 }
 
-// TestConnectorTokenAccessControl verifies that rules bound to a connector
-// token are enforced on the server before a request from that connector is
-// forwarded to a reverse provider.
-func TestConnectorTokenAccessControl(t *testing.T) {
-	allowedPort := startEchoPort(t)
-	blockedPort := startEchoPort(t)
-
-	wsPort := freeTCPPort(t)
-	connectorSocks := freeTCPPort(t)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	srv := linksocks.NewLinkSocksServer(linksocks.DefaultServerOption().
-		WithWSHost("127.0.0.1").
-		WithWSPort(wsPort).
-		WithLogger(zerolog.Nop()))
-	if err := srv.WaitReady(ctx, 10*time.Second); err != nil {
-		t.Fatalf("start server: %v", err)
-	}
-	t.Cleanup(srv.Close)
-
-	const reverseToken = "connector-ac-reverse-token"
-	if _, err := srv.AddReverseToken(&linksocks.ReverseTokenOptions{Token: reverseToken, Port: 0}); err != nil {
-		t.Fatalf("add reverse token: %v", err)
-	}
-
-	const connectorToken = "connector-access-control-token"
-	if _, err := srv.AddConnectorTokenWithRules(connectorToken, reverseToken, []linksocks.AccessRule{
-		{Addrs: []string{"127.0.0.0/8"}, Ports: []linksocks.PortSpec{linksocks.SinglePort(allowedPort)}},
-	}); err != nil {
-		t.Fatalf("add connector token with rules: %v", err)
-	}
-
-	// Provider: reverse client that performs the actual dial. This scenario
-	// exercises the legacy server-side enforcement path, so both peers speak
-	// protocol V1: a relay cannot inspect sealed destinations on V2.
-	provider := linksocks.NewLinkSocksClient(reverseToken, linksocks.DefaultClientOption().
-		WithWSURL(fmt.Sprintf("ws://127.0.0.1:%d", wsPort)).
-		WithReverse(true).
-		WithProtocolVersion(linksocks.ProtocolVersionV1).
-		WithSocksHost("127.0.0.1").
-		WithSocksPort(0).
-		WithSocksWaitServer(true).
-		WithLogger(zerolog.Nop()))
-	if err := provider.WaitReady(ctx, 10*time.Second); err != nil {
-		t.Fatalf("start provider: %v", err)
-	}
-	t.Cleanup(provider.Close)
-
-	// A V2 client on a connector token with server-side rules is refused at
-	// authentication: the relay could not enforce them on sealed traffic,
-	// and silently dropping enforcement is not an option.
-	v2Connector := linksocks.NewLinkSocksClient(connectorToken, linksocks.DefaultClientOption().
-		WithWSURL(fmt.Sprintf("ws://127.0.0.1:%d", wsPort)).
-		WithSocksHost("127.0.0.1").
-		WithSocksPort(0).
-		WithLogger(zerolog.Nop()))
-	t.Cleanup(v2Connector.Close)
-	err := v2Connector.WaitReady(ctx, 5*time.Second)
-	if err == nil {
-		t.Fatal("V2 connector on an access-controlled token unexpectedly authenticated")
-	}
-	if !strings.Contains(err.Error(), "access rules") {
-		t.Fatalf("V2 refusal should explain the access-control conflict, got: %v", err)
-	}
-
-	// Connector: forward-style client authenticated with the connector token.
-	connector := linksocks.NewLinkSocksClient(connectorToken, linksocks.DefaultClientOption().
-		WithWSURL(fmt.Sprintf("ws://127.0.0.1:%d", wsPort)).
-		WithProtocolVersion(linksocks.ProtocolVersionV1).
-		WithSocksHost("127.0.0.1").
-		WithSocksPort(connectorSocks).
-		WithSocksWaitServer(true).
-		WithLogger(zerolog.Nop()))
-	if err := connector.WaitReady(ctx, 10*time.Second); err != nil {
-		t.Fatalf("start connector: %v", err)
-	}
-	t.Cleanup(connector.Close)
-
-	proxyAddr := fmt.Sprintf("127.0.0.1:%d", connectorSocks)
-
-	// Wait until the connector is authenticated and a provider is available.
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		code := socks5Connect(t, proxyAddr, "127.0.0.1", allowedPort)
-		if code != 0x03 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("connector/provider never became available")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// Allowed target: forwarded to provider and echoes through the tunnel.
-	payload := []byte("hello through connector tunnel")
-	if code := socks5ConnectEcho(t, proxyAddr, "127.0.0.1", allowedPort, payload); code != 0x00 {
-		t.Errorf("allowed connector target reply = 0x%02x, want 0x00", code)
-	}
-	// Allowed subnet but disallowed port.
-	if code := socks5Connect(t, proxyAddr, "127.0.0.1", blockedPort); code != 0x04 {
-		t.Errorf("blocked connector port reply = 0x%02x, want 0x04", code)
-	}
-	// Disallowed subnet.
-	if code := socks5Connect(t, proxyAddr, "8.8.8.8", 80); code != 0x04 {
-		t.Errorf("blocked connector subnet reply = 0x%02x, want 0x04", code)
+func TestEndpointAccessControlThroughRelay(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version byte
+	}{
+		{"v1", linksocks.ProtocolVersionV1},
+		{"v2", linksocks.ProtocolVersionV2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testEndpointAccessControl(t, tc.version, false)
+		})
 	}
 }
 

@@ -114,7 +114,7 @@ func TestServerURLAuthChecksProtocolVersion(t *testing.T) {
 		wantClosed bool
 	}{
 		{name: "older minor warns", version: 0x01},
-		{name: "newer minor warns", version: 0x05},
+		{name: "newer minor warns", version: 0x06},
 		{name: "different major closes", version: 0x10, wantClosed: true},
 	}
 	for _, test := range tests {
