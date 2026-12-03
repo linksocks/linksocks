@@ -11,66 +11,71 @@ import (
 
 // startUDPEchoServer starts a UDP echo server (IPv4 or IPv6) and returns both IP and domain-based addresses
 func startUDPEchoServer(useIPv6 bool) (string, string, func(), error) {
-	port, err := getFreePort()
+	primaryNetwork := "udp4"
+	primaryIP := net.IPv4(127, 0, 0, 1)
+	secondaryNetwork := "udp6"
+	secondaryIP := net.IPv6loopback
+	if useIPv6 {
+		if !hasIPv6Support() {
+			return "", "", nil, fmt.Errorf("IPv6 not supported")
+		}
+		primaryNetwork, secondaryNetwork = secondaryNetwork, primaryNetwork
+		primaryIP, secondaryIP = secondaryIP, primaryIP
+	}
+
+	primary, err := net.ListenUDP(primaryNetwork, &net.UDPAddr{IP: primaryIP})
 	if err != nil {
 		return "", "", nil, err
 	}
-
-	network := "udp"
-	ip := "127.0.0.1"
-	if useIPv6 {
-		network = "udp6"
-		ip = "::1"
-		if conn, err := net.Dial("udp6", "[::1]:0"); err != nil {
-			return "", "", nil, fmt.Errorf("IPv6 not supported: %w", err)
-		} else {
-			conn.Close()
+	port := primary.LocalAddr().(*net.UDPAddr).Port
+	conns := []*net.UDPConn{primary}
+	if hasIPv6Support() {
+		secondary, err := net.ListenUDP(secondaryNetwork, &net.UDPAddr{IP: secondaryIP, Port: port})
+		if err != nil {
+			_ = primary.Close()
+			return "", "", nil, fmt.Errorf("start dual-stack UDP echo listener: %w", err)
 		}
+		conns = append(conns, secondary)
 	}
 
-	// Create both IP and domain-based addresses
+	ip := primaryIP.String()
 	ipAddr := ip
-	if useIPv6 {
+	if primaryNetwork == "udp6" {
 		ipAddr = fmt.Sprintf("[%s]", ip)
 	}
 	ipBasedAddr := fmt.Sprintf("%s:%d", ipAddr, port)
 	domainBasedAddr := fmt.Sprintf("localhost:%d", port)
 
-	conn, err := net.ListenUDP(network, &net.UDPAddr{
-		IP:   net.ParseIP(ip),
-		Port: port,
-	})
-	if err != nil {
-		return "", "", nil, err
-	}
-
 	done := make(chan struct{})
-	go func() {
-		defer conn.Close()
-		buf := make([]byte, 1024)
-		for {
-			select {
-			case <-done:
-				return
-			default:
-				n, remoteAddr, err := conn.ReadFromUDP(buf)
-				if err != nil {
-					continue
+	for _, conn := range conns {
+		go func(conn *net.UDPConn) {
+			defer conn.Close()
+			buf := make([]byte, 1024)
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					n, remoteAddr, err := conn.ReadFromUDP(buf)
+					if err != nil {
+						select {
+						case <-done:
+							return
+						default:
+							continue
+						}
+					}
+					_, _ = conn.WriteToUDP(buf[:n], remoteAddr)
 				}
-				// TestLogger.Info().Int("bytes", n).Msg("UDP echo server received")
-
-				_, err = conn.WriteToUDP(buf[:n], remoteAddr)
-				if err != nil {
-					continue
-				}
-				// TestLogger.Info().Int("bytes", n).Msg("UDP echo server sent")
 			}
-		}
-	}()
+		}(conn)
+	}
 
 	cleanup := func() {
 		close(done)
-		conn.Close()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
 	}
 
 	return ipBasedAddr, domainBasedAddr, cleanup, nil
