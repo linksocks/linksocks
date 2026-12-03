@@ -34,10 +34,12 @@ Note on ProtocolVersion:
       Major version mismatches SHOULD NOT be allowed to connect and MUST be explicitly warned/rejected.
 
 AuthMessage:
-    Version(1) + Type(1) + TokenLen(1) + Token(N) + Reverse(1) + Instance(16)
+    Version(1) + Type(1) + TokenLen(1) + Token(N) + Reverse(1) + Instance(16) + [Capabilities(4) if nonzero]
 
 AuthResponseMessage:
-    Version(1) + Type(1) + Success(1) + [ErrorLen(1) + Error(N) if !Success]
+    Version(1) + Type(1) + Success(1) + [ErrorLen(1) + Error(N) if !Success] +
+    [TokenLen(1) + Token(N) if Success && (Token or Capabilities present)] +
+    [Capabilities(4) if Success && nonzero]
 
 ConnectMessage:
     Version(1) + Type(1) + Protocol(1) + ChannelID(16) + [AddrLen(1) + Addr(N) + Port(2) if TCP]
@@ -50,7 +52,11 @@ DataMessage:
     [if UDP: AddrLen(1) + Addr(N) + Port(2) + TargetAddrLen(1) + TargetAddr(N) + TargetPort(2)]
 
 DisconnectMessage:
-    Version(1) + Type(1) + ChannelID(16) + [ErrorLen(1) + Error(N) if HasError]
+    Version(1) + Type(1) + ChannelID(16) +
+    [ErrorLen(1) + Error(N) if Error or CloseWrite] + [CloseWrite(1) if half-closing]
+
+TCP half-close reuses the existing AuthMessage, AuthResponseMessage and DisconnectMessage types;
+no new BinaryType is introduced.
 
 ConnectorMessage:
     Version(1) + Type(1) + ChannelID(16) + TokenLen(1) + Token(N) + Operation(1)
