@@ -1,4 +1,7 @@
 import asyncio
+import errno
+from concurrent.futures import Future
+from contextlib import contextmanager
 import threading
 import time
 import pytest
@@ -51,126 +54,104 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(skip_mark)
 
 
-@pytest.fixture(scope="session", name="udp_server")
-def local_udp_echo_server():
-    """Create a local udp echo server"""
-    udp_port = get_free_port()
+class _EchoProtocol(asyncio.DatagramProtocol):
+    def connection_made(self, transport):
+        self.transport = transport
 
-    async def echo_server():
-        class AsyncUDPServer(asyncio.DatagramProtocol):
-            def connection_made(self, transport):
-                self.transport = transport
+    def datagram_received(self, data, addr):
+        self.transport.sendto(data, addr)
 
-            def datagram_received(self, data, addr):
-                self.transport.sendto(data, addr)
 
-        return await asyncio.get_event_loop().create_datagram_endpoint(
-            AsyncUDPServer, local_addr=("127.0.0.1", udp_port)
-        )
+def _bind_udp_sockets(hosts):
+    for _ in range(32):
+        sockets = []
+        port = 0
+        try:
+            for family, host in hosts:
+                sock = socket.socket(family, socket.SOCK_DGRAM)
+                sockets.append(sock)
+                if family == socket.AF_INET6:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                sock.bind((host, port))
+                port = sock.getsockname()[1]
+            return sockets, port
+        except OSError as exc:
+            for sock in sockets:
+                sock.close()
+            if exc.errno not in (errno.EADDRINUSE, 10048):
+                raise
+    raise OSError("Unable to reserve a shared UDP port")
+
+
+@contextmanager
+def _udp_echo_server(hosts):
+    sockets, port = _bind_udp_sockets(hosts)
+    ready = Future()
 
     def run_server():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        transport, _ = loop.run_until_complete(echo_server())
+        transports = []
+
+        async def start():
+            for sock in sockets:
+                transport, _ = await loop.create_datagram_endpoint(
+                    _EchoProtocol, sock=sock
+                )
+                transports.append(transport)
+
         try:
+            loop.run_until_complete(start())
+            ready.set_result(loop)
             loop.run_forever()
+        except BaseException as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            else:
+                raise
         finally:
-            transport.close()
+            for transport in transports:
+                transport.close()
+            loop.run_until_complete(asyncio.sleep(0))
             loop.close()
+            for sock in sockets:
+                sock.close()
 
-    server_thread = threading.Thread(target=run_server)
-    server_thread.daemon = True
+    server_thread = threading.Thread(target=run_server, daemon=True)
     server_thread.start()
+    try:
+        loop = ready.result(timeout=10)
+        yield port
+    finally:
+        if ready.done() and ready.exception() is None:
+            loop = ready.result()
+            loop.call_soon_threadsafe(loop.stop)
+        server_thread.join(timeout=10)
+        assert not server_thread.is_alive(), "UDP echo server did not stop"
 
-    time.sleep(1)
 
-    yield f"127.0.0.1:{udp_port}"
+@pytest.fixture(scope="session", name="udp_server")
+def local_udp_echo_server():
+    """Create a local UDP echo server."""
+    with _udp_echo_server([(socket.AF_INET, "127.0.0.1")]) as port:
+        yield f"127.0.0.1:{port}"
 
 
 @pytest.fixture(scope="session", name="udp_server_v6")
 def local_udp_echo_server_v6():
-    """Create a local ipv6 udp echo server"""
-    udp_port = get_free_port(ipv6=True)
-
-    async def echo_server():
-        class AsyncUDPServer(asyncio.DatagramProtocol):
-            def connection_made(self, transport):
-                self.transport = transport
-
-            def datagram_received(self, data, addr):
-                self.transport.sendto(data, addr)
-
-        return await asyncio.get_event_loop().create_datagram_endpoint(
-            AsyncUDPServer, local_addr=("::1", udp_port), family=socket.AF_INET6
-        )
-
-    def run_server():
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        transport, _ = loop.run_until_complete(echo_server())
-        try:
-            loop.run_forever()
-        finally:
-            transport.close()
-            loop.close()
-
-    server_thread = threading.Thread(target=run_server)
-    server_thread.daemon = True
-    server_thread.start()
-
-    time.sleep(1)
-
-    yield f"[::1]:{udp_port}"
+    """Create a local IPv6 UDP echo server."""
+    with _udp_echo_server([(socket.AF_INET6, "::1")]) as port:
+        yield f"[::1]:{port}"
 
 
 @pytest.fixture(scope="session", name="udp_server_domain")
 def local_udp_echo_server_domain():
-    """Create a local UDP echo server reachable through either localhost address family"""
-    udp_port = get_free_port()
-
-    async def echo_server():
-        class AsyncUDPServer(asyncio.DatagramProtocol):
-            def connection_made(self, transport):
-                self.transport = transport
-
-            def datagram_received(self, data, addr):
-                self.transport.sendto(data, addr)
-
-        loop = asyncio.get_event_loop()
-        transports = []
-        transport, _ = await loop.create_datagram_endpoint(
-            AsyncUDPServer,
-            local_addr=("127.0.0.1", udp_port),
-            family=socket.AF_INET,
-        )
-        transports.append(transport)
-        if has_ipv6_support():
-            transport_v6, _ = await loop.create_datagram_endpoint(
-                AsyncUDPServer,
-                local_addr=("::1", udp_port),
-                family=socket.AF_INET6,
-            )
-            transports.append(transport_v6)
-        return transports
-
-    def run_server():
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        transports = loop.run_until_complete(echo_server())
-        try:
-            loop.run_forever()
-        finally:
-            for transport in transports:
-                transport.close()
-            loop.close()
-
-    server_thread = threading.Thread(target=run_server)
-    server_thread.daemon = True
-    server_thread.start()
-
-    time.sleep(1)
-
-    yield f"localhost:{udp_port}"
+    """Create a UDP echo server reachable through either localhost family."""
+    hosts = [(socket.AF_INET, "127.0.0.1")]
+    if has_ipv6_support():
+        hosts.append((socket.AF_INET6, "::1"))
+    with _udp_echo_server(hosts) as port:
+        yield f"localhost:{port}"
 
 
 @pytest.fixture(scope="session", name="website")

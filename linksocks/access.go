@@ -158,7 +158,7 @@ func parseAddrSpec(spec string) (ipRange, error) {
 				endIP = net.IPv4(base[0], base[1], base[2], byte(last))
 			}
 		}
-		if endIP == nil || bytes.Compare(startIP.To16(), endIP.To16()) > 0 {
+		if endIP == nil || (startIP.To4() == nil) != (endIP.To4() == nil) || bytes.Compare(startIP.To16(), endIP.To16()) > 0 {
 			return ipRange{}, fmt.Errorf("invalid address range %q", spec)
 		}
 		return ipRange{start: startIP.To16(), end: endIP.To16()}, nil
@@ -172,14 +172,7 @@ func parseAddrSpec(spec string) (ipRange, error) {
 
 // ipNetEnd returns the last IP of a subnet (the broadcast address).
 func ipNetEnd(ipNet *net.IPNet) net.IP {
-	if ip4 := ipNet.IP.To4(); ip4 != nil {
-		end := make(net.IP, 4)
-		for i := range ip4 {
-			end[i] = ip4[i] | ^ipNet.Mask[i]
-		}
-		return end
-	}
-	end := make(net.IP, 16)
+	end := make(net.IP, len(ipNet.Mask))
 	for i := range ipNet.Mask {
 		end[i] = ipNet.IP[i] | ^ipNet.Mask[i]
 	}
@@ -196,16 +189,61 @@ func (a *AccessControl) Empty() bool {
 // SOCKS client waiting: the destination is rejected instead.
 const accessResolveTimeout = 3 * time.Second
 
+func (a *AccessControl) allowsAnyAddress(port int) bool {
+	if a.Empty() {
+		return true
+	}
+	for _, rule := range a.rules {
+		if len(rule.addrs) != 0 {
+			continue
+		}
+		if len(rule.ports) == 0 || portInRanges(rule.ports, port) {
+			return true
+		}
+	}
+	return false
+}
+
 // Allow reports whether a destination host:port is permitted. A destination
-// matches when one rule allows both the address and the port. Domain names are
-// resolved and must match one of the allowed ranges; unresolvable domains are
-// rejected.
+// matches when one rule allows both the address and the port. Domain names
+// are resolved when an address restriction applies.
 func (a *AccessControl) Allow(host string, port int) bool {
 	return a.allowWithResolver(host, port, net.DefaultResolver)
 }
 
+type accessIPResolver interface {
+	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
+}
+
+func resolveAccessControlledTarget(ctx context.Context, ac *AccessControl, host string, port int, resolver accessIPResolver) (string, error) {
+	if ac.Empty() || ac.allowsAnyAddress(port) {
+		return host, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ac.Allow(ip.String(), port) {
+			return ip.String(), nil
+		}
+		return "", fmt.Errorf("destination %s:%d blocked by access control", host, port)
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, accessResolveTimeout)
+	defer cancel()
+	addresses, err := resolver.LookupIPAddr(resolveCtx, host)
+	if err != nil {
+		return "", fmt.Errorf("resolve destination %s: %w", host, err)
+	}
+	for _, address := range addresses {
+		if address.IP != nil && ac.Allow(address.IP.String(), port) {
+			return address.String(), nil
+		}
+	}
+	return "", fmt.Errorf("destination %s:%d blocked by access control", host, port)
+}
+
 func (a *AccessControl) allowWithResolver(host string, port int, resolver *net.Resolver) bool {
-	if a.Empty() {
+	if a.allowsAnyAddress(port) {
 		return true
 	}
 	var ips []net.IP

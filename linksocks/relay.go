@@ -246,14 +246,23 @@ func (o *RelayOption) WithDialAccessControl(ac *AccessControl) *RelayOption {
 	return o
 }
 
-// checkEntryAccess verifies a local proxy request target against the
-// token-level rule attached to ctx, falling back to the relay-wide entry rule.
-func (r *Relay) checkEntryAccess(ctx context.Context, host string, port int) error {
+// entryTargetAddress applies the local entry policy and pins restricted hostnames
+// to an address that passed the policy check before the request crosses the tunnel.
+func (r *Relay) entryTargetAddress(ctx context.Context, host string, port int) (string, error) {
+	return r.entryTargetAddressWithResolver(ctx, host, port, net.DefaultResolver)
+}
+
+func (r *Relay) entryTargetAddressWithResolver(ctx context.Context, host string, port int, resolver accessIPResolver) (string, error) {
 	ac := accessControlFromContext(ctx)
-	if ac == nil {
+	if ac == nil || ac.Empty() {
 		ac = r.EntryAccessControl()
 	}
-	return r.checkRule(ac, host, port)
+	return resolveAccessControlledTarget(ctx, ac, host, port, resolver)
+}
+
+func (r *Relay) checkEntryAccess(ctx context.Context, host string, port int) error {
+	_, err := r.entryTargetAddress(ctx, host, port)
+	return err
 }
 
 // checkDialAccess verifies a destination before dialing against the
@@ -503,6 +512,10 @@ func (r *Relay) logicalChannel(channelID uuid.UUID) (*logicalChannel, bool) {
 }
 
 func (r *Relay) deliverChannelControl(channelID uuid.UUID, msg BaseMessage) bool {
+	return r.deliverChannelControlUntil(channelID, msg, nil)
+}
+
+func (r *Relay) deliverChannelControlUntil(channelID uuid.UUID, msg BaseMessage, done <-chan struct{}) bool {
 	value, ok := r.messageQueues.Load(channelID)
 	if !ok {
 		return false
@@ -514,6 +527,8 @@ func (r *Relay) deliverChannelControl(channelID uuid.UUID, msg BaseMessage) bool
 	case queue <- msg:
 		return true
 	case <-r.done:
+		return false
+	case <-done:
 		return false
 	case <-timer.C:
 		return false
@@ -603,8 +618,11 @@ func (r *Relay) logicalChannelPath(channelID uuid.UUID) string {
 func NewRelay(logger zerolog.Logger, option *RelayOption) *Relay {
 	if option == nil {
 		option = NewDefaultRelayOption()
+	} else if option.BufferSize <= 0 {
+		optionCopy := *option
+		optionCopy.BufferSize = DefaultBufferSize
+		option = &optionCopy
 	}
-
 	r := &Relay{
 		log:          logger,
 		option:       option,
@@ -705,17 +723,8 @@ func (r *Relay) HandleNetworkConnection(ctx context.Context, ws MessageWriter, r
 			_ = ws.WriteMessage(disc)
 			return fmt.Errorf("resume requested for unknown channel %s", request.ChannelID)
 		}
-		if err := channel.Switch(ws, channelPathRelay); err != nil {
+		if err := channel.resumeWithWriter(ws, channelPathRelay); err != nil {
 			return err
-		}
-		// The channel is bound to a live link again: reset the suspend
-		// window so repeated short drops cannot starve the grace period
-		// accumulated from the first failure.
-		channel.resume()
-		if channel.migrationEnabled() {
-			// Data the old transport left unacknowledged goes out before the
-			// peer starts waiting on the new one.
-			return channel.replayPending()
 		}
 		return nil
 	}
@@ -798,47 +807,99 @@ func (r *Relay) HandleTCPConnection(ctx context.Context, ws MessageWriter, reque
 	return r.HandleRemoteTCPForward(childCtx, ws, conn, request.ChannelID)
 }
 
-func (r *Relay) dialUpstreamProxy() (net.Conn, error) {
-	var deadline time.Time
-	if r.option.ConnectTimeout > 0 {
-		deadline = time.Now().Add(r.option.ConnectTimeout)
-	}
-	dialer := net.Dialer{Deadline: deadline}
-	conn, err := dialer.Dial("tcp", r.option.UpstreamProxy)
-	if err != nil {
-		return nil, fmt.Errorf("connect to proxy error: %w", err)
-	}
-	if err := conn.SetDeadline(deadline); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
+type upstreamProxyConn struct {
+	net.Conn
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopCancel func() bool
+	finished   bool
 }
 
-// dialViaSocks5 establishes a connection through an upstream SOCKS5 proxy
+func (c *upstreamProxyConn) abort() {
+	if c.finished {
+		return
+	}
+	c.finished = true
+	c.stopCancel()
+	c.cancel()
+	_ = c.Conn.Close()
+}
+
+func (c *upstreamProxyConn) release() (net.Conn, error) {
+	if c.finished {
+		return nil, errors.New("upstream proxy connection already finalized")
+	}
+	c.finished = true
+	if !c.stopCancel() {
+		err := c.ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		c.cancel()
+		_ = c.Conn.Close()
+		return nil, err
+	}
+	if err := c.ctx.Err(); err != nil {
+		c.cancel()
+		_ = c.Conn.Close()
+		return nil, err
+	}
+	c.cancel()
+	return c.Conn, nil
+}
+
+func (c *upstreamProxyConn) interrupted(err error) error {
+	if ctxErr := c.ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
+func (r *Relay) dialUpstreamProxy(ctx context.Context) (*upstreamProxyConn, error) {
+	if (r.option.UpstreamUsername == "") != (r.option.UpstreamPassword == "") {
+		return nil, errors.New("upstream proxy username and password must both be configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var proxyCtx context.Context
+	var cancel context.CancelFunc
+	if r.option.ConnectTimeout > 0 {
+		proxyCtx, cancel = context.WithTimeout(ctx, r.option.ConnectTimeout)
+	} else {
+		proxyCtx, cancel = context.WithCancel(ctx)
+	}
+	conn, err := (&net.Dialer{}).DialContext(proxyCtx, "tcp", r.option.UpstreamProxy)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("connect to proxy error: %w", err)
+	}
+	proxy := &upstreamProxyConn{Conn: conn, ctx: proxyCtx, cancel: cancel}
+	proxy.stopCancel = context.AfterFunc(proxyCtx, func() {
+		_ = conn.Close()
+	})
+	return proxy, nil
+}
+
+// dialViaSocks5 establishes a connection through an upstream SOCKS5 proxy.
 func (r *Relay) dialViaSocks5(targetAddr string) (net.Conn, error) {
-	proxyConn, err := r.dialUpstreamProxy()
+	return r.dialViaSocks5Context(context.Background(), targetAddr)
+}
+
+func (r *Relay) dialViaSocks5Context(ctx context.Context, targetAddr string) (net.Conn, error) {
+	proxyConn, err := r.dialUpstreamProxy(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer proxyConn.abort()
 
-	// Negotiate with SOCKS5 proxy
 	if err := r.socks5Handshake(proxyConn); err != nil {
-		proxyConn.Close()
-		return nil, fmt.Errorf("socks5 handshake error: %w", err)
+		return nil, fmt.Errorf("socks5 handshake error: %w", proxyConn.interrupted(err))
 	}
-
-	// Send connect request
 	if err := r.socks5Connect(proxyConn, targetAddr); err != nil {
-		proxyConn.Close()
-		return nil, fmt.Errorf("socks5 connect error: %w", err)
+		return nil, fmt.Errorf("socks5 connect error: %w", proxyConn.interrupted(err))
 	}
-
-	if err := proxyConn.SetDeadline(time.Time{}); err != nil {
-		proxyConn.Close()
-		return nil, err
-	}
-	return proxyConn, nil
+	return proxyConn.release()
 }
 
 // socks5Handshake performs SOCKS5 protocol handshake with authentication if needed
@@ -986,46 +1047,41 @@ func (r *Relay) socks5Connect(conn net.Conn, targetAddr string) error {
 	return err
 }
 
-// dialViaHTTP establishes a connection through an HTTP CONNECT proxy
+// dialViaHTTP establishes a connection through an HTTP CONNECT proxy.
 func (r *Relay) dialViaHTTP(targetAddr string) (net.Conn, error) {
-	proxyConn, err := r.dialUpstreamProxy()
+	return r.dialViaHTTPContext(context.Background(), targetAddr)
+}
+
+func (r *Relay) dialViaHTTPContext(ctx context.Context, targetAddr string) (net.Conn, error) {
+	proxyConn, err := r.dialUpstreamProxy(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer proxyConn.abort()
 
-	// Build CONNECT request
 	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetAddr, targetAddr)
-
-	// Add proxy authentication if provided
 	if r.option.UpstreamUsername != "" && r.option.UpstreamPassword != "" {
 		auth := r.option.UpstreamUsername + ":" + r.option.UpstreamPassword
 		encoded := base64Encode([]byte(auth))
 		connectReq += fmt.Sprintf("Proxy-Authorization: Basic %s\r\n", encoded)
 	}
-
 	connectReq += "\r\n"
 
-	// Send CONNECT request
 	if _, err := proxyConn.Write([]byte(connectReq)); err != nil {
-		proxyConn.Close()
-		return nil, fmt.Errorf("write CONNECT request error: %w", err)
+		return nil, fmt.Errorf("write CONNECT request error: %w", proxyConn.interrupted(err))
 	}
 
 	buffered := newBufferedConn(proxyConn)
 	response, err := http.ReadResponse(buffered.Reader(), &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		proxyConn.Close()
-		return nil, fmt.Errorf("read CONNECT response error: %w", err)
+		return nil, fmt.Errorf("read CONNECT response error: %w", proxyConn.interrupted(err))
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		proxyConn.Close()
 		return nil, fmt.Errorf("HTTP CONNECT failed: %s", response.Status)
 	}
-	if err := proxyConn.SetDeadline(time.Time{}); err != nil {
-		proxyConn.Close()
+	if _, err := proxyConn.release(); err != nil {
 		return nil, err
 	}
-
 	return buffered, nil
 }
 
@@ -1163,7 +1219,15 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 	}
 	methods := buffer[:nmethods]
 
-	if socksUsername != "" && socksPassword != "" {
+	if socksUsername != "" || socksPassword != "" {
+		if socksUsername == "" || socksPassword == "" {
+			_, err := socksConn.Write([]byte{0x05, 0xFF})
+			_ = socksConn.Close()
+			if err != nil {
+				return fmt.Errorf("write auth method error: %w", err)
+			}
+			return fmt.Errorf("SOCKS username and password must both be configured")
+		}
 		// Require username/password authentication
 		var hasUserPass bool
 		for _, method := range methods {
@@ -1260,32 +1324,44 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 	}
 
 	cmd := buffer[1]
+	if buffer[2] != 0 {
+		sendFailureAndClose(0x01)
+		return fmt.Errorf("invalid SOCKS reserved byte: %d", buffer[2])
+	}
+	if cmd != 0x01 && cmd != 0x03 {
+		sendFailureAndClose(0x07)
+		return fmt.Errorf("unsupported command: %d", cmd)
+	}
 	atyp := buffer[3]
 	var targetAddr string
 	var targetPort uint16
 
-	// Parse address based on type
+	// Parse address based on type.
 	switch atyp {
-	case 0x01: // IPv4 (4 bytes addr + 2 bytes port)
+	case 0x01:
 		if _, err := io.ReadFull(socksConn, buffer[:6]); err != nil {
 			sendFailureAndClose(0x01)
 			return fmt.Errorf("read IPv4 address error: %w", err)
 		}
 		targetAddr = net.IP(buffer[:4]).String()
 		targetPort = binary.BigEndian.Uint16(buffer[4:6])
-	case 0x03: // Domain (1 byte len + domain + 2 bytes port)
+	case 0x03:
 		if _, err := io.ReadFull(socksConn, buffer[:1]); err != nil {
 			sendFailureAndClose(0x01)
 			return fmt.Errorf("read domain length error: %w", err)
 		}
 		domainLen := int(buffer[0])
+		if domainLen == 0 {
+			sendFailureAndClose(0x01)
+			return fmt.Errorf("empty SOCKS domain")
+		}
 		if _, err := io.ReadFull(socksConn, buffer[:domainLen+2]); err != nil {
 			sendFailureAndClose(0x01)
 			return fmt.Errorf("read domain error: %w", err)
 		}
 		targetAddr = string(buffer[:domainLen])
 		targetPort = binary.BigEndian.Uint16(buffer[domainLen : domainLen+2])
-	case 0x04: // IPv6 (16 bytes addr + 2 bytes port)
+	case 0x04:
 		if _, err := io.ReadFull(socksConn, buffer[:18]); err != nil {
 			sendFailureAndClose(0x01)
 			return fmt.Errorf("read IPv6 address error: %w", err)
@@ -1293,16 +1369,16 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 		targetAddr = net.IP(buffer[:16]).String()
 		targetPort = binary.BigEndian.Uint16(buffer[16:18])
 	default:
-		sendFailureAndClose(0x08) // Address type not supported
+		sendFailureAndClose(0x08)
 		return fmt.Errorf("unsupported address type: %d", atyp)
 	}
-
 	// Handle different commands
 	switch cmd {
 	case 0x01: // CONNECT
-		if err := r.checkEntryAccess(ctx, targetAddr, int(targetPort)); err != nil {
+		dialTargetAddr, err := r.entryTargetAddress(ctx, targetAddr, int(targetPort))
+		if err != nil {
 			r.log.Warn().Str("address", targetAddr).Int("port", int(targetPort)).Msg("SOCKS CONNECT blocked by access control")
-			sendFailureAndClose(0x02) // connection not allowed by ruleset
+			sendFailureAndClose(0x02)
 			return err
 		}
 
@@ -1321,7 +1397,7 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 		// Send connection request to server
 		requestData := ConnectMessage{
 			Protocol:  "tcp",
-			Address:   targetAddr,
+			Address:   dialTargetAddr,
 			Port:      int(targetPort),
 			ChannelID: channelID,
 		}
@@ -1989,6 +2065,9 @@ func (r *Relay) HandleSocksUDPForward(ctx context.Context, ws MessageWriter, udp
 	// Create a child context that can be cancelled
 	ctx, cancel := context.WithCancel(ctx)
 	r.udpChannels.Store(channelID, cancel)
+	defer socksConn.Close()
+	defer udpConn.Close()
+
 	defer func() {
 		cancel()
 		r.udpChannels.Delete(channelID)
@@ -2051,7 +2130,8 @@ func (r *Relay) HandleSocksUDPForward(ctx context.Context, ws MessageWriter, udp
 				r.log.Trace().Err(err).Msg("Invalid SOCKS UDP datagram")
 				continue
 			}
-			if err := r.checkEntryAccess(ctx, targetAddr, targetPort); err != nil {
+			dialTargetAddr, err := r.entryTargetAddress(ctx, targetAddr, targetPort)
+			if err != nil {
 				r.log.Warn().Str("address", targetAddr).Int("port", targetPort).Msg("UDP packet blocked by access control")
 				continue
 			}
@@ -2066,7 +2146,7 @@ func (r *Relay) HandleSocksUDPForward(ctx context.Context, ws MessageWriter, udp
 				Protocol:    "udp",
 				ChannelID:   channelID,
 				Data:        payload,
-				TargetAddr:  targetAddr,
+				TargetAddr:  dialTargetAddr,
 				TargetPort:  targetPort,
 				Compression: r.determineCompression(len(payload)),
 			}

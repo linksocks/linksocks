@@ -37,6 +37,7 @@ type logicalChannel struct {
 
 	mu          sync.Mutex
 	writeMu     sync.Mutex
+	receiveMu   sync.Mutex
 	path        channelPath
 	writer      MessageWriter
 	fallback    MessageWriter
@@ -102,6 +103,9 @@ func (c *logicalChannel) WriteMessage(msg BaseMessage) error {
 		}
 		return c.recoverWrite(w, prepared, migration, err)
 	}
+	if err := c.flushPending(migration); err != nil {
+		return c.recoverWrite(c.currentWriter(), prepared, migration, err)
+	}
 	c.resume()
 	return nil
 }
@@ -159,11 +163,13 @@ func (c *logicalChannel) recoverWrite(failed MessageWriter, msg BaseMessage, mig
 	}
 	refuser, refuses := failed.(relayFallbackRefuser)
 	if !refuses || !refuser.RefuseRelayFallback() {
-		if err := c.switchToFallback("write failure"); err != nil {
+		if err := c.switchToFallbackLocked(failed, "write failure"); err != nil {
+			return &transportDownError{cause: err}
+		}
+		if err := c.flushPending(migration); err != nil {
 			return &transportDownError{cause: err}
 		}
 		if data, ok := msg.(DataMessage); ok && migration && data.Sequence != 0 {
-			// switchToFallback replayed the pending buffer, this frame included.
 			return nil
 		}
 		return c.writeRecovered(msg)
@@ -175,10 +181,14 @@ func (c *logicalChannel) recoverWrite(failed MessageWriter, msg BaseMessage, mig
 		}
 		return &transportDownError{cause: err}
 	}
-	// The new writer has nothing on the wire yet: flush whatever the failed
-	// transport left unacknowledged before sending new data.
-	if err := c.replayPendingLocked(); err != nil {
-		return &transportDownError{cause: err}
+	// Flush pending data only when the resume path has not already done so.
+	c.mu.Lock()
+	needsReplay := c.flushedGen != c.writerGen
+	c.mu.Unlock()
+	if needsReplay {
+		if err := c.replayPendingLocked(); err != nil {
+			return &transportDownError{cause: err}
+		}
 	}
 	if data, ok := msg.(DataMessage); ok && migration && data.Sequence != 0 {
 		return nil
@@ -346,10 +356,24 @@ func (c *logicalChannel) closeIfGeneration(generation uint64) bool {
 }
 
 func (c *logicalChannel) switchToFallback(reason string) error {
+	return c.switchToFallbackForWriter(nil, reason)
+}
+
+func (c *logicalChannel) switchToFallbackForWriter(expected MessageWriter, reason string) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.switchToFallbackLocked(expected, reason)
+}
+
+func (c *logicalChannel) switchToFallbackLocked(expected MessageWriter, reason string) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return errors.New("logical channel: closed")
+	}
+	if expected != nil && c.writer != expected {
+		c.mu.Unlock()
+		return nil
 	}
 	if refuser, ok := c.writer.(relayFallbackRefuser); ok && refuser.RefuseRelayFallback() {
 		c.mu.Unlock()
@@ -377,6 +401,40 @@ func (c *logicalChannel) switchToFallback(reason string) error {
 
 func (c *logicalChannel) switchToDirect(writer MessageWriter) error {
 	return c.Switch(writer, channelPathDirect)
+}
+
+func (c *logicalChannel) resumeDirect(writer MessageWriter) error {
+	return c.resumeWithWriter(writer, channelPathDirect)
+}
+
+func (c *logicalChannel) resumeWithWriter(writer MessageWriter, path channelPath) error {
+	if err := c.Switch(writer, path); err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	c.mu.Lock()
+	needsReplay := c.flushedGen != c.writerGen
+	c.mu.Unlock()
+	if needsReplay {
+		if err := c.replayPendingLocked(); err != nil {
+			return err
+		}
+	}
+	c.resume()
+	return nil
+}
+
+func (c *logicalChannel) resumeWithWriterLocked(writer MessageWriter, path channelPath) error {
+	if err := c.Switch(writer, path); err != nil {
+		return err
+	}
+	if err := c.replayPendingLocked(); err != nil {
+		return err
+	}
+	c.resume()
+	return nil
 }
 
 func (c *logicalChannel) setRequest(request ConnectMessage) {
@@ -419,28 +477,51 @@ func (c *logicalChannel) requestMessage() ConnectMessage {
 }
 
 func (c *logicalChannel) switchToRelay() error {
+	_, err := c.switchToRelayFromWriter(nil)
+	return err
+}
+
+func (c *logicalChannel) switchToRelayFromWriter(expected MessageWriter) (bool, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	c.mu.Lock()
-	if refuser, ok := c.writer.(relayFallbackRefuser); ok && refuser.RefuseRelayFallback() {
-		// A sealed transport must never be swapped for the plaintext relay
-		// writer, even if a peer asks it to migrate.
+	if c.closed {
 		c.mu.Unlock()
-		return errors.New("logical channel: plaintext migration disabled for this transport")
+		return false, errors.New("logical channel: closed")
 	}
-	c.mu.Unlock()
-	c.mu.Lock()
+	if expected != nil && c.writer != expected {
+		c.mu.Unlock()
+		return false, nil
+	}
+	if refuser, ok := c.writer.(relayFallbackRefuser); ok && refuser.RefuseRelayFallback() {
+		c.mu.Unlock()
+		return false, errors.New("logical channel: plaintext migration disabled for this transport")
+	}
 	fallback := c.fallback
-	migration := c.migration
-	c.mu.Unlock()
 	if fallback == nil {
-		return errors.New("logical channel: no relay fallback")
+		c.mu.Unlock()
+		return false, errors.New("logical channel: no relay fallback")
 	}
-	if err := c.Switch(fallback, channelPathRelay); err != nil {
-		return err
+	migration := c.migration
+	c.writer = fallback
+	c.path = channelPathRelay
+	c.writerGen++
+	c.wakeResumeWaitersLocked()
+	c.mu.Unlock()
+
+	if migration {
+		if err := c.replayPendingLocked(); err != nil {
+			return true, err
+		}
 	}
-	if !migration {
-		return nil
-	}
-	return c.replayPending()
+	return true, nil
+}
+
+func (c *logicalChannel) isCurrentWriter(expected MessageWriter) bool {
+	c.mu.Lock()
+	current := !c.closed && c.writer == expected
+	c.mu.Unlock()
+	return current
 }
 
 func (c *logicalChannel) acceptData(msg DataMessage) bool {

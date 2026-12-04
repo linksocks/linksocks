@@ -1308,7 +1308,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			if req.Resume {
 
 				if channel, ok := c.relay.logicalChannel(req.ChannelID); ok {
-					if err := channel.switchToDirect(w); err != nil {
+					if err := channel.resumeDirect(w); err != nil {
 						return err
 					}
 					go c.directQUICChannelReadLoop(streamCtx, ch)
@@ -1447,7 +1447,9 @@ func (c *LinkSocksClient) resumeRelayChannels(ws MessageWriter) {
 				c.log.Debug().Err(err).Str("channel_id", channel.id.String()).Msg("Secure channel resume on reconnect failed")
 				return true
 			}
-			channel.resume()
+			if err := channel.resumeWithWriter(channel.currentWriter(), channelPathRelay); err != nil {
+				c.log.Debug().Err(err).Str("channel_id", channel.id.String()).Msg("Secure channel pending data replay failed")
+			}
 			return true
 		}
 		request := channel.requestMessage()
@@ -1455,6 +1457,10 @@ func (c *LinkSocksClient) resumeRelayChannels(ws MessageWriter) {
 		c.relay.logMessage(request, "send", ws.Label())
 		if err := ws.WriteMessage(request); err != nil {
 			c.log.Debug().Err(err).Str("channel_id", request.ChannelID.String()).Msg("Relay channel resume on reconnect failed")
+			return true
+		}
+		if err := channel.resumeWithWriter(channel.currentWriter(), channelPathRelay); err != nil {
+			c.log.Debug().Err(err).Str("channel_id", request.ChannelID.String()).Msg("Relay channel pending data replay failed")
 		}
 		return true
 	})
@@ -1475,7 +1481,12 @@ func (c *LinkSocksClient) resumeLogicalChannels(ctx context.Context, plane *Dire
 		writer := newDirectQUICDialWriter(ctx, c, plane, "direct-quic")
 		if err := writer.WriteMessage(request); err != nil {
 			c.log.Debug().Err(err).Str("channel_id", request.ChannelID.String()).Msg("Direct channel resume failed")
+			return true
 		}
+		if err := channel.resumeWithWriter(writer, channelPathDirect); err != nil {
+			c.log.Debug().Err(err).Str("channel_id", request.ChannelID.String()).Msg("Direct channel pending data replay failed")
+		}
+		writer.startReadLoop()
 		return true
 	})
 }
@@ -3514,7 +3525,7 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 				c.log.Trace().Int("binary_type", int(m.BinaryType)).Msg("Dropped unknown binary message")
 
 			case DataMessage:
-				c.deliverDataMessage(m)
+				c.deliverDataMessageUntil(m, ctx.Done())
 
 			case ChannelBindMessage:
 				// The relay uses this message to establish the peer mapping.
@@ -3591,7 +3602,10 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 					if c.relay.secure != nil && c.relay.secure.deliverControl(m.ChannelID, m) {
 						continue
 					}
-					if !c.relay.deliverChannelControl(m.ChannelID, m) {
+					if !c.relay.deliverChannelControlUntil(m.ChannelID, m, ctx.Done()) {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
 						c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver TCP half-close")
 						c.relay.disconnectChannel(m.ChannelID)
 					}

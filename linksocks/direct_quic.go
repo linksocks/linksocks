@@ -180,6 +180,21 @@ func newDirectQUICClientTLSConfig() *tls.Config {
 	}
 }
 
+// bindDirectQUICStreamContext extends the handshake context to stream I/O after the QUIC stream is opened.
+func bindDirectQUICStreamContext(ctx context.Context, stream *quic.Stream) func() bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	} else {
+		_ = stream.SetDeadline(time.Time{})
+	}
+	return context.AfterFunc(ctx, func() {
+		_ = stream.SetDeadline(time.Now())
+	})
+}
+
 func directQUICClientAuth(ctx context.Context, conn *quic.Conn, sessionID uuid.UUID, sessionKey []byte) error {
 	binding, err := directQUICConnBinding(conn)
 	if err != nil {
@@ -190,6 +205,8 @@ func directQUICClientAuth(ctx context.Context, conn *quic.Conn, sessionID uuid.U
 		return err
 	}
 	defer s.Close()
+	stopContext := bindDirectQUICStreamContext(ctx, s)
+	defer stopContext()
 
 	var nonce [8]byte
 	_, _ = rand.Read(nonce[:])
@@ -233,6 +250,8 @@ func directQUICServerAuth(ctx context.Context, conn *quic.Conn, sessionID uuid.U
 		return err
 	}
 	defer s.Close()
+	stopContext := bindDirectQUICStreamContext(ctx, s)
+	defer stopContext()
 
 	buf := make([]byte, directQUICHandshakeLen)
 	if _, err := io.ReadFull(s, buf); err != nil {

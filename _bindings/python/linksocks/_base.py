@@ -677,86 +677,138 @@ _logger_registry: Dict[str, logging.Logger] = {}
 _log_listeners: List[Callable[[List], None]] = []
 _listener_thread: Optional[threading.Thread] = None
 _listener_active: bool = False
+_listener_lock = threading.RLock()
+_listener_changed = threading.Condition(_listener_lock)
+
+
+def _start_log_listener_locked() -> None:
+    global _listener_thread, _listener_active
+    if _listener_thread is not None and _listener_thread.is_alive():
+        _listener_active = True
+        _listener_changed.notify_all()
+        return
+
+    def _run() -> None:
+        global _listener_thread, _listener_active
+        try:
+            while True:
+                with _listener_lock:
+                    if not _listener_active:
+                        _listener_thread = None
+                        _listener_changed.notify_all()
+                        return
+
+                entries = backend.WaitForLogEntries(2000)
+                if not entries:
+                    continue
+
+                for entry in entries:
+                    try:
+                        logger_id = getattr(entry, "LoggerID", None)
+                        if logger_id is None and isinstance(entry, dict):
+                            logger_id = entry.get("LoggerID")
+
+                        message = getattr(entry, "Message", None)
+                        if message is None and isinstance(entry, dict):
+                            message = entry.get("Message")
+
+                        if not message:
+                            continue
+
+                        py_logger = _logger_registry.get(str(logger_id)) or _logger
+                        _emit_go_log(py_logger, str(message))
+                    except Exception:
+                        continue
+        finally:
+            with _listener_lock:
+                if _listener_thread is threading.current_thread():
+                    _listener_thread = None
+                    _listener_active = False
+                    _listener_changed.notify_all()
+
+    _listener_active = True
+    thread = threading.Thread(target=_run, name="linksocks-go-log-listener", daemon=True)
+    _listener_thread = thread
+    try:
+        thread.start()
+    except BaseException:
+        _listener_active = False
+        _listener_thread = None
+        raise
 
 
 def _start_log_listener() -> None:
-    """Start background thread to drain Go log buffer and forward to Python loggers."""
-    global _listener_thread, _listener_active
-    if _listener_active and _listener_thread and _listener_thread.is_alive():
-        return
-    _listener_active = True
-
-    def _run() -> None:
-        # Drain loop: wait for entries with timeout to allow graceful shutdown
-        while _listener_active:
-            entries = backend.WaitForLogEntries(2000)
-
-            if not entries:
-                continue
-
-            # Iterate returned entries; handle both attr and dict styles
-            for entry in entries:
-                try:
-                    logger_id = getattr(entry, "LoggerID", None)
-                    if logger_id is None and isinstance(entry, dict):
-                        logger_id = entry.get("LoggerID")
-
-                    message = getattr(entry, "Message", None)
-                    if message is None and isinstance(entry, dict):
-                        message = entry.get("Message")
-
-                    if not message:
-                        continue
-
-                    py_logger = _logger_registry.get(str(logger_id)) or _logger
-                    _emit_go_log(py_logger, str(message))
-                except Exception:
-                    # Never let logging path crash the listener
-                    continue
-
-    _listener_thread = threading.Thread(target=_run, name="linksocks-go-log-listener", daemon=True)
-    _listener_thread.start()
+    with _listener_lock:
+        _start_log_listener_locked()
 
 
-def _stop_log_listener() -> None:
-    """Stop the background log listener thread."""
+def _stop_log_listener_locked() -> Optional[threading.Thread]:
     global _listener_active
     _listener_active = False
     try:
         backend.CancelLogWaiters()
     except Exception:
         pass
+    return _listener_thread
+
+
+def _wait_for_log_listener_stop(thread: Optional[threading.Thread]) -> None:
+    if thread is None or thread is threading.current_thread():
+        return
+    with _listener_changed:
+        _listener_changed.wait_for(
+            lambda: _listener_thread is not thread or _listener_active,
+            timeout=2.5,
+        )
+        stopped = _listener_thread is not thread
+    if stopped:
+        thread.join()
+
+
+def _stop_log_listener() -> None:
+    with _listener_lock:
+        thread = _stop_log_listener_locked()
+    _wait_for_log_listener_stop(thread)
 
 
 class BufferZerologLogger:
     """Buffer-based logger system for Go bindings."""
-    
+
     def __init__(self, py_logger: logging.Logger, logger_id: str):
         self.py_logger = py_logger
         self.logger_id = logger_id
-        # Ensure background listener is running
-        _start_log_listener()
-
-        # Prefer Go logger with explicit ID so we can map entries back
-        try:
-            # Newer binding that tags entries with our provided ID
-            self.go_logger = backend.NewLoggerWithID(self.logger_id)
-        except Exception:
-            # Fallback to older API; if present, still try callback path
+        with _listener_lock:
+            _logger_registry[logger_id] = py_logger
             try:
-                def log_callback(line: str) -> None:
-                    _emit_go_log(py_logger, line)
+                _start_log_listener_locked()
+            except BaseException:
+                _logger_registry.pop(logger_id, None)
+                if not _logger_registry:
+                    _stop_log_listener_locked()
+                raise
 
-                self.go_logger = backend.NewLogger(log_callback)
+        try:
+            try:
+                self.go_logger = backend.NewLoggerWithID(self.logger_id)
             except Exception:
-                # As a last resort, create a default Go logger
-                self.go_logger = backend.NewLoggerWithID(self.logger_id)  # may still raise; surface to caller
-        _logger_registry[logger_id] = py_logger
-    
-    def cleanup(self):
-        """Clean up logger resources."""
-        if self.logger_id in _logger_registry:
-            del _logger_registry[self.logger_id]
+                try:
+                    def log_callback(line: str) -> None:
+                        _emit_go_log(py_logger, line)
+
+                    self.go_logger = backend.NewLogger(log_callback)
+                except Exception:
+                    self.go_logger = backend.NewLoggerWithID(self.logger_id)
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def cleanup(self) -> None:
+        thread = None
+        with _listener_lock:
+            _logger_registry.pop(self.logger_id, None)
+            if not _logger_registry:
+                thread = _stop_log_listener_locked()
+        _wait_for_log_listener_stop(thread)
 
 
 @dataclass

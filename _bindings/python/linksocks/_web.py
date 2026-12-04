@@ -109,11 +109,27 @@ class Web:
         """Access the Python logger for this web provider."""
         return self._managed_logger.py_logger
 
+    def _get_raw(self):
+        with self._close_lock:
+            raw = self._raw
+            if raw is None:
+                raise RuntimeError("web provider is closed")
+            return raw
+
     @property
     def host(self) -> str:
         """The current remote hostname, updated when a temporary URL rotates."""
-        if self._raw:
-            self._host = self._raw.host()
+        try:
+            raw = self._get_raw()
+        except RuntimeError:
+            return self._host
+        try:
+            self._host = raw.host()
+        except Exception:
+            with self._close_lock:
+                if self._raw is None:
+                    return self._host
+            raise
         return self._host
 
     def wait_ready(self, timeout: Optional[DurationLike] = None) -> str:
@@ -123,9 +139,15 @@ class Web:
             timeout_ns = _to_duration(timeout)
             if timeout_ns > 0:
                 timeout_ms = (timeout_ns + 999_999) // 1_000_000
-        if not self._raw:
-            raise RuntimeError("web provider is closed")
-        self._host = self._raw.wait_registered(timeout_ms)
+        raw = self._get_raw()
+        try:
+            host = raw.wait_registered(timeout_ms)
+        except Exception:
+            with self._close_lock:
+                if self._raw is None:
+                    raise RuntimeError("web provider is closed")
+            raise
+        self._host = host
         return self._host
 
     async def async_wait_ready(self, timeout: Optional[DurationLike] = None) -> str:

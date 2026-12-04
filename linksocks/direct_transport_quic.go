@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -177,24 +178,31 @@ type directQUICChannelWriter struct {
 	// remote version field whenever the direct peer state resets, and a
 	// sealed channel must not be swapped to the plaintext relay writer
 	// because of that transient zero.
-	sealedResume     bool
-	peerCapabilities uint32
+	sealedResume     atomic.Bool
+	peerCapabilities atomic.Uint32
 }
 
 // latchSealedResume records the sealed-resume contract for this writer from
 // the peer version observed at setup time.
 func (w *directQUICChannelWriter) latchSealedResume(version byte) {
 	if protocolMajor(version) == protocolMajor(ProtocolVersionV2) {
-		w.sealedResume = true
+		w.sealedResume.Store(true)
 	}
 }
 
 func (w *directQUICChannelWriter) latchPeerCapabilities(capabilities uint32) {
-	w.peerCapabilities = capabilities
+	w.peerCapabilities.Store(capabilities)
 }
 
 func (w *directQUICChannelWriter) PeerCapabilities() uint32 {
-	return w.peerCapabilities
+	return w.peerCapabilities.Load()
+}
+
+func (w *directQUICChannelWriter) ownsChannel(channel *directQUICChannel) bool {
+	w.mu.Lock()
+	current := w.ch
+	w.mu.Unlock()
+	return current == channel
 }
 
 func newDirectQUICDialWriter(ctx context.Context, c *LinkSocksClient, p *DirectQUICDataPlane, label string) *directQUICChannelWriter {
@@ -234,7 +242,7 @@ func (w *directQUICChannelWriter) DirectLink() bool { return true }
 // connection fails and the entry side re-establishes the channel through a
 // fresh sealed session instead.
 func (w *directQUICChannelWriter) RefuseRelayFallback() bool {
-	return w.sealedResume || w.relayResumeDisabled()
+	return w.sealedResume.Load() || w.relayResumeDisabled()
 }
 
 func (w *directQUICChannelWriter) relayResumeDisabled() bool {
@@ -257,6 +265,7 @@ func (w *directQUICChannelWriter) WriteMessage(msg BaseMessage) error {
 	if err != nil {
 		return err
 	}
+
 	if req, ok := msg.(ConnectMessage); ok && w.c != nil {
 		fallback := newClientRelayWriter(w.c)
 		channel, exists := w.c.relay.logicalChannel(req.ChannelID)
@@ -293,7 +302,7 @@ func (w *directQUICChannelWriter) WriteMessage(msg BaseMessage) error {
 		w.latchPeerCapabilities(remoteCapabilities)
 		channel.enableMigration(protocolUsesPlaintextMigration(remoteProtocolVersion) ||
 			protocolUsesSealedResume(remoteProtocolVersion, req.Protocol))
-		if w.sealedResume && req.Protocol == "tcp" && w.c.relay.secure != nil {
+		if w.sealedResume.Load() && req.Protocol == "tcp" && w.c.relay.secure != nil {
 			// The entry side owns the resume handshake; this writer is its
 			// direct transport, and a failure here re-establishes the channel
 			// through a fresh sealed session on the relay. A direct-only
@@ -325,14 +334,29 @@ func (w *directQUICChannelWriter) WriteMessage(msg BaseMessage) error {
 					Msg("Failed to report direct channel binding to the relay")
 			}
 		}
+		if !req.Resume {
+			w.startReadLoop()
+		}
 		if opened {
-			if req.Resume {
-				return channel.replayPendingLocked()
-			}
 			return nil
 		}
 	}
 	return ch.WriteMessage(msg)
+}
+
+func (w *directQUICChannelWriter) startReadLoop() {
+	if w.c == nil || w.disableReadLoop {
+		return
+	}
+	w.mu.Lock()
+	ch := w.ch
+	w.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	w.readOn.Do(func() {
+		go w.c.directQUICChannelReadLoop(w.ctx, ch)
+	})
 }
 
 func (w *directQUICChannelWriter) getOrOpenChannel(msg BaseMessage) (*directQUICChannel, bool, error) {
@@ -362,11 +386,6 @@ func (w *directQUICChannelWriter) getOrOpenChannel(msg BaseMessage) (*directQUIC
 		w.ch = ch
 		w.mu.Unlock()
 
-		if w.c != nil && !w.disableReadLoop {
-			w.readOn.Do(func() {
-				go w.c.directQUICChannelReadLoop(w.ctx, ch)
-			})
-		}
 		return ch, true, nil
 	}
 
@@ -385,6 +404,17 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 	}
 	channelID := ch.ID()
 	label := "direct-quic/" + channelID.String()
+	channel, ok := c.relay.logicalChannel(channelID)
+	if !ok {
+		_ = ch.Close()
+		return
+	}
+	writer, writerGen := channel.writerSnapshot()
+	directWriter, ok := writer.(*directQUICChannelWriter)
+	if !ok || !directWriter.ownsChannel(ch) {
+		_ = ch.Close()
+		return
+	}
 
 	for {
 		select {
@@ -392,15 +422,23 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 			return
 		default:
 		}
+		if !channel.isCurrentWriter(writer) {
+			_ = ch.Close()
+			return
+		}
 
 		msg, err := ch.ReadMessage(ctx)
+		if !channel.isCurrentWriter(writer) {
+			_ = ch.Close()
+			return
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			var streamErr *quic.StreamError
 			if errors.Is(err, io.EOF) || (errors.As(err, &streamErr) && streamErr.ErrorCode == 0) {
-				c.relay.disconnectChannel(channelID)
+				c.relay.disconnectChannelAtGeneration(channelID, channel, writerGen)
 				_ = ch.Close()
 				return
 			}
@@ -413,7 +451,7 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 			c.directMu.Unlock()
 			c.log.Debug().Err(err).Str("label", label).Dur("backoff", readBackoff).Msg("Direct QUIC channel read error")
 			c.directMarkDegraded(time.Now(), readBackoff, err.Error())
-			_ = c.handleDirectChannelFailure(channelID, err.Error())
+			_ = channel.switchToFallbackForWriter(writer, err.Error())
 			_ = ch.Close()
 			return
 		}
@@ -423,23 +461,23 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 
 		switch m := msg.(type) {
 		case DataMessage:
-			c.deliverDataMessage(m)
+			c.deliverDataMessageUntil(m, ctx.Done())
 
 		case ChannelDataAckMessage:
-			if channel, ok := c.relay.logicalChannel(m.ChannelID); ok {
-				channel.acknowledge(m.Sequence)
-			}
+			channel.acknowledge(m.Sequence)
 
 		case ConnectResponseMessage:
 			if c.relay.option.FastOpen {
 				if m.Success {
 					c.relay.SetConnectionSuccess(m.ChannelID)
 				} else {
-					c.relay.disconnectChannel(m.ChannelID)
+					c.relay.disconnectChannelAtGeneration(channelID, channel, writerGen)
 				}
 			} else if queue, ok := c.relay.messageQueues.Load(m.ChannelID); ok {
 				select {
 				case queue.(chan BaseMessage) <- m:
+				case <-ctx.Done():
+					return
 				case <-time.After(2 * time.Second):
 					c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Timeout delivering direct QUIC connect response")
 				}
@@ -447,34 +485,45 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 
 		case DisconnectMessage:
 			if m.CloseWrite {
-				if !c.relay.deliverChannelControl(m.ChannelID, m) {
+				if !c.relay.deliverChannelControlUntil(m.ChannelID, m, ctx.Done()) {
+					if ctx.Err() != nil {
+						return
+					}
 					c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver direct TCP half-close")
-					c.relay.disconnectChannel(m.ChannelID)
+					c.relay.disconnectChannelAtGeneration(channelID, channel, writerGen)
 				}
 				continue
 			}
-			c.relay.disconnectChannel(m.ChannelID)
+			c.relay.disconnectChannelAtGeneration(channelID, channel, writerGen)
 			_ = ch.Close()
 			return
 
 		case ChannelMigrateAckMessage:
-			if channel, ok := c.relay.logicalChannel(m.ChannelID); ok && channel.migrationEnabled() && !m.Success {
-				_ = c.handleDirectChannelFailure(m.ChannelID, m.Error)
+			if channel.migrationEnabled() && !m.Success {
+				_ = channel.switchToFallbackForWriter(writer, m.Error)
+				_ = ch.Close()
+				return
 			}
 
 		case ChannelMigrateMessage:
-			if channel, ok := c.relay.logicalChannel(m.ChannelID); ok {
-				if !channel.migrationEnabled() {
-					continue
+			if !channel.migrationEnabled() {
+				continue
+			}
+			ack := ChannelMigrateAckMessage{ChannelID: m.ChannelID, Success: false, Error: "failed to switch to relay"}
+			switched, err := channel.switchToRelayFromWriter(writer)
+			if switched && err == nil {
+				ack.Success = true
+				ack.Error = ""
+			}
+			if switched {
+				if currentWriter := channel.currentWriter(); currentWriter != nil {
+					_ = currentWriter.WriteMessage(ack)
 				}
-				ack := ChannelMigrateAckMessage{ChannelID: m.ChannelID, Success: false, Error: "failed to switch to relay"}
-				if err := channel.switchToRelay(); err == nil {
-					ack.Success = true
-					ack.Error = ""
-				}
-				if writer := channel.currentWriter(); writer != nil {
-					_ = writer.WriteMessage(ack)
-				}
+				_ = ch.Close()
+				return
+			}
+			if err != nil && channel.isCurrentWriter(writer) {
+				_ = writer.WriteMessage(ack)
 			}
 
 		default:
@@ -503,7 +552,14 @@ func (c *LinkSocksClient) handleDirectChannelFailure(channelID uuid.UUID, reason
 var directQueueFullWait = 30 * time.Second
 
 func (c *LinkSocksClient) deliverDataMessage(msg DataMessage) {
+	c.deliverDataMessageUntil(msg, nil)
+}
+
+// done releases a receive-queue wait when the transport or secure session owning the read loop is stopping.
+func (c *LinkSocksClient) deliverDataMessageUntil(msg DataMessage, done <-chan struct{}) {
 	if channel, ok := c.relay.logicalChannel(msg.ChannelID); ok {
+		channel.receiveMu.Lock()
+		defer channel.receiveMu.Unlock()
 		if !channel.acceptData(msg) {
 			if channel.isDuplicate(msg.Sequence) {
 				_ = channel.acknowledgeMessage(msg.Sequence)
@@ -513,14 +569,19 @@ func (c *LinkSocksClient) deliverDataMessage(msg DataMessage) {
 		if queue, ok := c.relay.messageQueues.Load(msg.ChannelID); ok {
 			queueCh := queue.(chan BaseMessage)
 			select {
+			case <-done:
+				channel.rejectData(msg.Sequence)
+				return
+			default:
+			}
+			select {
 			case queueCh <- msg:
 				return
 			default:
 			}
 			// The queue is full: wait for the consumer instead of dropping.
-			// Sequenced data must never be lost silently; if the queue makes
-			// no progress at all within the budget, close the channel so the
-			// application sees a failure instead of a corrupted stream.
+			// Sequenced data must never be lost silently; close the channel if
+			// the queue makes no progress within the wait budget.
 			timer := time.NewTimer(directQueueFullWait)
 			defer timer.Stop()
 			select {
@@ -531,7 +592,8 @@ func (c *LinkSocksClient) deliverDataMessage(msg DataMessage) {
 					Msg("Receive queue stayed full; closing channel instead of dropping sequenced data")
 				channel.rejectData(msg.Sequence)
 				c.relay.disconnectChannel(msg.ChannelID)
-				return
+			case <-done:
+				channel.rejectData(msg.Sequence)
 			}
 		} else {
 			channel.rejectData(msg.Sequence)
@@ -540,6 +602,11 @@ func (c *LinkSocksClient) deliverDataMessage(msg DataMessage) {
 	}
 	if queue, ok := c.relay.messageQueues.Load(msg.ChannelID); ok {
 		queueCh := queue.(chan BaseMessage)
+		select {
+		case <-done:
+			return
+		default:
+		}
 		select {
 		case queueCh <- msg:
 			return
@@ -551,10 +618,10 @@ func (c *LinkSocksClient) deliverDataMessage(msg DataMessage) {
 		case queueCh <- msg:
 		case <-timer.C:
 			c.log.Warn().Str("channel_id", msg.ChannelID.String()).Msg("Receive queue stayed full, dropping unsequenced data")
+		case <-done:
 		}
 		return
 	}
-	// Channel not bound yet: hold the data until the channel binds, like the
-	// relay-side orphan buffer, instead of dropping it.
+	// The channel is not bound yet; retain data until its binding is established.
 	c.relay.bufferOrphanData(msg)
 }

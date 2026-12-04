@@ -164,8 +164,15 @@ func (h *secureHub) register(s *secureSession) bool {
 		s.close(errSecureSessionClosed)
 		return false
 	}
-	h.sessions.Store(s.channelID, s)
+	// A replacement handshake supersedes the old reader for this channel ID.
+	old, replaced := h.sessions.Swap(s.channelID, s)
 	h.warmMu.Unlock()
+	if replaced {
+		previous := old.(*secureSession)
+		if previous != s {
+			previous.close(errSecureSessionClosed)
+		}
+	}
 	h.wakeWaiters(s.channelID)
 	return true
 }
@@ -277,6 +284,29 @@ func (h *secureHub) close(channelID uuid.UUID) {
 	}
 }
 
+// closeSession removes and closes exactly one session without affecting a replacement for the same channel ID.
+func (h *secureHub) closeSession(sess *secureSession, err error) {
+	h.remove(sess)
+	sess.close(err)
+}
+
+// switchResumedSession releases the new session if its logical channel closed during the resume handshake.
+func (h *secureHub) switchResumedSession(channel *logicalChannel, sess *secureSession) error {
+	if err := channel.resumeWithWriter(sess, channelPathRelay); err != nil {
+		h.closeSession(sess, err)
+		return err
+	}
+	return nil
+}
+
+func (h *secureHub) switchResumedSessionLocked(channel *logicalChannel, sess *secureSession) error {
+	if err := channel.resumeWithWriterLocked(sess, channelPathRelay); err != nil {
+		h.closeSession(sess, err)
+		return err
+	}
+	return nil
+}
+
 // deliver hands one ciphertext frame from the transport to its session.
 // Frames for unknown channels are dropped: peers never send sealed data for a
 // channel the local side has not opened or accepted.
@@ -309,7 +339,7 @@ func (h *secureHub) openChannel(link MessageWriter, channelID uuid.UUID, queue c
 
 	open := ChannelOpenMessage{ChannelID: channelID}
 	if err := sess.writeWithGrace(func(link MessageWriter) error { return link.WriteMessage(open) }); err != nil {
-		h.close(channelID)
+		h.closeSession(sess, err)
 		return nil, err
 	}
 
@@ -321,7 +351,7 @@ func (h *secureHub) openChannel(link MessageWriter, channelID uuid.UUID, queue c
 		select {
 		case <-sess.ready:
 			if err := sess.awaitChannelAuth(secureAuthTimeout); err != nil {
-				h.close(channelID)
+				h.closeSession(sess, err)
 				return nil, err
 			}
 			return sess, nil
@@ -330,12 +360,13 @@ func (h *secureHub) openChannel(link MessageWriter, channelID uuid.UUID, queue c
 		case msg := <-queue:
 			// The relay refuses an open with a plaintext ConnectResponse.
 			if resp, ok := msg.(ConnectResponseMessage); ok && !resp.Success {
-				h.close(channelID)
 				reason := resp.Error
 				if reason == "" {
 					reason = "channel open refused by relay"
 				}
-				return nil, errors.New(reason)
+				err := errors.New(reason)
+				h.closeSession(sess, err)
+				return nil, err
 			}
 			// Nothing else can legitimately precede the handshake; put it
 			// back for the connect wait that follows this call.
@@ -344,8 +375,9 @@ func (h *secureHub) openChannel(link MessageWriter, channelID uuid.UUID, queue c
 			default:
 			}
 		case <-timer.C:
-			h.close(channelID)
-			return nil, errors.New("secure channel handshake timeout")
+			err := errors.New("secure channel handshake timeout")
+			h.closeSession(sess, err)
+			return nil, err
 		}
 	}
 }
@@ -373,11 +405,11 @@ func (h *secureHub) resumeChannel(channel *logicalChannel) error {
 	}
 	req.Resume = true
 	if err := sess.WriteMessage(req); err != nil {
-		h.close(channel.id)
+		h.closeSession(sess, err)
 		return err
 	}
 	h.log.Info().Str("channel_id", channel.id.String()).Msg("Resumed direct channel through the relay")
-	return channel.Switch(sess, channelPathRelay)
+	return h.switchResumedSessionLocked(channel, sess)
 }
 
 func (h *secureHub) newSession(link MessageWriter, channelID uuid.UUID, initiator bool) (*secureSession, error) {
@@ -967,6 +999,10 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 
 	case DataMessage:
 		if s.initiator {
+			if channel, ok := s.hub.relay.logicalChannel(m.ChannelID); ok {
+				channel.receiveMu.Lock()
+				defer channel.receiveMu.Unlock()
+			}
 			if !s.acceptInboundData(m) {
 				return
 			}
@@ -980,7 +1016,7 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 			return
 		}
 		if c != nil {
-			c.deliverDataMessage(m)
+			c.deliverDataMessageUntil(m, s.done)
 			return
 		}
 		if q, ok := s.hub.relay.messageQueues.Load(m.ChannelID); ok {
@@ -1012,8 +1048,13 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 				s.deliverToQueue(m)
 				return
 			}
-			if !s.hub.relay.deliverChannelControl(m.ChannelID, m) {
-				s.hub.relay.disconnectChannel(m.ChannelID)
+			if !s.hub.relay.deliverChannelControlUntil(m.ChannelID, m, s.done) {
+				select {
+				case <-s.done:
+					return
+				default:
+					s.hub.relay.disconnectChannel(m.ChannelID)
+				}
 			}
 			return
 		}

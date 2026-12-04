@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -237,8 +238,15 @@ func (r *Relay) HandleHTTPProxyRequest(ctx context.Context, ws MessageWriter, co
 		_ = conn.Close()
 		return fmt.Errorf("read HTTP proxy request error: %w", err)
 	}
+	if request.Body != nil {
+		defer request.Body.Close()
+	}
 
-	if username != "" && password != "" {
+	if username != "" || password != "" {
+		if username == "" || password == "" {
+			_ = r.writeHTTPProxyAuthRequired(conn)
+			return fmt.Errorf("HTTP proxy username and password must both be configured")
+		}
 		if err := r.authenticateHTTPProxy(request, username, password); err != nil {
 			_ = r.writeHTTPProxyAuthRequired(conn)
 			return err
@@ -257,12 +265,12 @@ func (r *Relay) authenticateHTTPProxy(request *http.Request, expectedUsername st
 		return fmt.Errorf("HTTP proxy authentication required")
 	}
 
-	const basicPrefix = "Basic "
-	if !strings.HasPrefix(authorizationHeader, basicPrefix) {
+	parts := strings.Fields(authorizationHeader)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Basic") {
 		return fmt.Errorf("unsupported HTTP proxy authentication scheme")
 	}
 
-	decodedCredentials, err := base64.StdEncoding.DecodeString(strings.TrimSpace(authorizationHeader[len(basicPrefix):]))
+	decodedCredentials, err := base64.StdEncoding.DecodeString(parts[1])
 	if err != nil {
 		return fmt.Errorf("invalid HTTP proxy authentication encoding")
 	}
@@ -383,7 +391,8 @@ func (r *Relay) handleHTTPConnect(ctx context.Context, ws MessageWriter, conn *b
 		return err
 	}
 
-	if err := r.checkEntryAccess(ctx, targetHost, targetPort); err != nil {
+	dialHost, err := r.entryTargetAddress(ctx, targetHost, targetPort)
+	if err != nil {
 		r.log.Warn().Str("address", targetHost).Int("port", targetPort).Msg("HTTP CONNECT blocked by access control")
 		_ = r.writeHTTPProxyError(conn, http.StatusForbidden, "Destination blocked by access control")
 		return err
@@ -398,7 +407,7 @@ func (r *Relay) handleHTTPConnect(ctx context.Context, ws MessageWriter, conn *b
 
 	connectRequest := ConnectMessage{
 		Protocol:  "tcp",
-		Address:   targetHost,
+		Address:   dialHost,
 		Port:      targetPort,
 		ChannelID: channelID,
 	}
@@ -449,7 +458,8 @@ func (r *Relay) handleHTTPAbsoluteRequest(ctx context.Context, ws MessageWriter,
 		return err
 	}
 
-	if err := r.checkEntryAccess(ctx, targetHost, targetPort); err != nil {
+	dialHost, err := r.entryTargetAddress(ctx, targetHost, targetPort)
+	if err != nil {
 		r.log.Warn().Str("address", targetHost).Int("port", targetPort).Msg("HTTP proxy request blocked by access control")
 		_ = r.writeHTTPProxyError(conn, http.StatusForbidden, "Destination blocked by access control")
 		return err
@@ -464,7 +474,7 @@ func (r *Relay) handleHTTPAbsoluteRequest(ctx context.Context, ws MessageWriter,
 
 	connectRequest := ConnectMessage{
 		Protocol:  "tcp",
-		Address:   targetHost,
+		Address:   dialHost,
 		Port:      targetPort,
 		ChannelID: channelID,
 	}
@@ -515,36 +525,139 @@ func (r *Relay) handleHTTPAbsoluteRequest(ctx context.Context, ws MessageWriter,
 	// Pipe: write rewritten request into the tunnel as the first payload, then
 	// continue with standard bidirectional TCP forwarding for the response.
 	requestPipeReader, requestPipeWriter := net.Pipe()
-	go func() {
-		defer requestPipeWriter.Close()
-		if err := outboundRequest.Write(requestPipeWriter); err != nil {
-			r.log.Debug().Err(err).Msg("Failed to write rewritten HTTP proxy request")
-		}
-	}()
+	forwardCtx, cancelForward := context.WithCancel(ctx)
+	defer cancelForward()
 
-	// Combine rewritten request stream with any leftover client bytes (usually none
-	// after ReadRequest consumed headers/body) via multi-reader conn facade.
-	combined := &httpProxyClientConn{
-		Conn:   conn,
-		reader: io.MultiReader(requestPipeReader, conn),
+	var bodyReader *proxyRequestBody
+	if outboundRequest.Body != nil {
+		bodyReader = &proxyRequestBody{ReadCloser: outboundRequest.Body, cancel: cancelForward}
+		outboundRequest.Body = bodyReader
 	}
 
-	return r.HandleSocksTCPForward(ctx, ws, combined, channelID)
+	requestWriteDone := make(chan error, 1)
+	go func() {
+		err := outboundRequest.Write(requestPipeWriter)
+		_ = requestPipeWriter.Close()
+		requestWriteDone <- err
+	}()
+
+	combined := &httpProxyClientConn{
+		Conn:        conn,
+		reader:      io.MultiReader(requestPipeReader, conn),
+		closeReader: requestPipeReader,
+	}
+	forwardDone := make(chan error, 1)
+	go func() {
+		forwardDone <- r.HandleSocksTCPForward(forwardCtx, ws, combined, channelID)
+	}()
+
+	select {
+	case writeErr := <-requestWriteDone:
+		if bodyReader != nil {
+			_ = bodyReader.Close()
+		}
+		if writeErr != nil {
+			cancelForward()
+		}
+		forwardErr := <-forwardDone
+		if bodyReader != nil {
+			if bodyErr := bodyReader.ReadError(); bodyErr != nil {
+				return fmt.Errorf("read HTTP proxy request body: %w", bodyErr)
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if writeErr != nil && forwardErr == nil {
+			return fmt.Errorf("write rewritten HTTP proxy request: %w", writeErr)
+		}
+		return forwardErr
+	case forwardErr := <-forwardDone:
+		if bodyReader != nil {
+			_ = bodyReader.Close()
+		}
+		writeErr := <-requestWriteDone
+		if bodyReader != nil {
+			if bodyErr := bodyReader.ReadError(); bodyErr != nil {
+				return fmt.Errorf("read HTTP proxy request body: %w", bodyErr)
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if writeErr != nil && forwardErr == nil {
+			return fmt.Errorf("write rewritten HTTP proxy request: %w", writeErr)
+		}
+		return forwardErr
+	case <-ctx.Done():
+		cancelForward()
+		if bodyReader != nil {
+			_ = bodyReader.Close()
+		}
+		<-forwardDone
+		<-requestWriteDone
+		return ctx.Err()
+	}
 }
 
 // httpProxyClientConn presents a net.Conn whose Read order is: rewritten request,
 // then the original client connection (for pipelined follow-ups, typically unused).
 type httpProxyClientConn struct {
 	net.Conn
-	reader io.Reader
+	reader      io.Reader
+	closeReader io.Closer
 }
 
 func (c *httpProxyClientConn) Read(payload []byte) (int, error) {
 	return c.reader.Read(payload)
 }
 
+func (c *httpProxyClientConn) Close() error {
+	if c.closeReader != nil {
+		_ = c.closeReader.Close()
+	}
+	return c.Conn.Close()
+}
+
 func (c *httpProxyClientConn) CloseWrite() error {
 	return closeTCPWrite(c.Conn)
+}
+
+type proxyRequestBody struct {
+	io.ReadCloser
+	mu     sync.Mutex
+	err    error
+	closed bool
+	cancel context.CancelFunc
+}
+
+func (b *proxyRequestBody) Read(payload []byte) (int, error) {
+	n, err := b.ReadCloser.Read(payload)
+	if err != nil && err != io.EOF {
+		b.mu.Lock()
+		closed := b.closed
+		if !closed && b.err == nil {
+			b.err = err
+		}
+		b.mu.Unlock()
+		if !closed {
+			b.cancel()
+		}
+	}
+	return n, err
+}
+
+func (b *proxyRequestBody) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	return b.ReadCloser.Close()
+}
+
+func (b *proxyRequestBody) ReadError() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err
 }
 
 func (r *Relay) waitForConnectSuccess(ctx context.Context, channelQueue <-chan BaseMessage, channelID uuid.UUID, targetHost string, targetPort int) error {

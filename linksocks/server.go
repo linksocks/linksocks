@@ -2116,7 +2116,10 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 					return
 				}
 				if _, hasLocalQueue := s.relay.messageQueues.Load(m.ChannelID); hasLocalQueue {
-					if !s.relay.deliverChannelControl(m.ChannelID, m) {
+					if !s.relay.deliverChannelControlUntil(m.ChannelID, m, ctx.Done()) {
+						if ctx.Err() != nil {
+							return
+						}
 						s.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver TCP half-close to local channel")
 						s.relay.disconnectChannel(m.ChannelID)
 					}

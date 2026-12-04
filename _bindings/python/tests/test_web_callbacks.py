@@ -101,6 +101,48 @@ def test_web_host_is_cached_after_wait_ready(monkeypatch):
     assert web.host == "registered.example"
 
 
+def test_web_wait_ready_reports_concurrent_close(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    instances = []
+
+    class BlockingWeb(FakeWeb):
+        def wait_registered(self, timeout_ms):
+            started.set()
+            release.wait(timeout=2)
+            if self.closed:
+                raise RuntimeError("closed")
+            return self.current_host
+
+    def new_web(config):
+        raw = BlockingWeb(config)
+        instances.append(raw)
+        return raw
+
+    monkeypatch.setattr(web_module, "_FFIWeb", new_web)
+    monkeypatch.setattr(web_module, "BufferZerologLogger", FakeLogger)
+
+    web = web_module.Web(["http://127.0.0.1:8080"])
+    errors = []
+
+    def wait_ready():
+        try:
+            web.wait_ready(timeout=1)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=wait_ready)
+    thread.start()
+    assert started.wait(1)
+    web.close()
+    release.set()
+    thread.join(2)
+
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert str(errors[0]) == "web provider is closed"
+
+
 def test_web_close_is_safe_when_called_concurrently(monkeypatch):
     instances = []
 

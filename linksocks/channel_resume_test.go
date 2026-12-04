@@ -46,7 +46,7 @@ func TestSealedWriteFailureResumesAndFlushesInOrder(t *testing.T) {
 
 	channel.setResumeFn(func() error {
 		resumeCalls.Add(1)
-		return channel.Switch(resumed, channelPathRelay)
+		return channel.resumeWithWriterLocked(resumed, channelPathRelay)
 	})
 
 	// First message: the writer fails, the resume installs a new one, and the
@@ -117,8 +117,8 @@ func TestSealedWriteFailureWaitsForPeerResume(t *testing.T) {
 
 	// The peer's resume arrives: the channel switches writer and the waiting
 	// write finishes by flushing the pending frame.
-	if err := channel.Switch(resumed, channelPathRelay); err != nil {
-		t.Fatalf("switch: %v", err)
+	if err := channel.resumeWithWriter(resumed, channelPathRelay); err != nil {
+		t.Fatalf("resume with peer writer: %v", err)
 	}
 
 	select {

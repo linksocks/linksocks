@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -117,7 +118,7 @@ var (
 	logBuffer   []LogEntry
 	bufferMutex sync.RWMutex
 	bufferSize  = 10000 // Maximum number of log entries to keep
-	loggerCount int64
+	loggerCount atomic.Int64
 
 	// Channel for notifying new log entries
 	logNotifyChannels []chan struct{}
@@ -184,28 +185,29 @@ func GetLogEntries() []LogEntry {
 	return entries
 }
 
-// WaitForLogEntries waits for new log entries with timeout (in milliseconds)
-// Returns log entries when available, or nil on timeout
-// If timeoutMs is 0, waits indefinitely
+// WaitForLogEntries waits for new log entries with timeout (in milliseconds).
+// Returns log entries when available, or nil on timeout.
+// If timeoutMs is 0, waits indefinitely.
 func WaitForLogEntries(timeoutMs int64) []LogEntry {
-	// First, check if there are already entries available
+	return waitForLogEntries(timeoutMs, nil)
+}
+
+func waitForLogEntries(timeoutMs int64, beforeRegister func()) []LogEntry {
 	if entries := GetLogEntries(); entries != nil {
 		return entries
 	}
+	if beforeRegister != nil {
+		beforeRegister()
+	}
 
-	// Create a notification channel for this listener
 	notifyCh := make(chan struct{}, 1)
-
-	// Register the channel
 	channelsMutex.Lock()
 	logNotifyChannels = append(logNotifyChannels, notifyCh)
 	channelsMutex.Unlock()
 
-	// Cleanup function to remove the channel
 	defer func() {
 		channelsMutex.Lock()
 		defer channelsMutex.Unlock()
-		// Remove by identity to avoid stale indexes under concurrent activity.
 		for i, ch := range logNotifyChannels {
 			if ch == notifyCh {
 				logNotifyChannels = append(logNotifyChannels[:i], logNotifyChannels[i+1:]...)
@@ -214,7 +216,10 @@ func WaitForLogEntries(timeoutMs int64) []LogEntry {
 		}
 	}()
 
-	// Wait for notification or timeout
+	if entries := GetLogEntries(); entries != nil {
+		return entries
+	}
+
 	if timeoutMs > 0 {
 		timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
 		defer timer.Stop()
@@ -223,13 +228,12 @@ func WaitForLogEntries(timeoutMs int64) []LogEntry {
 		case <-notifyCh:
 			return GetLogEntries()
 		case <-timer.C:
-			return nil // Timeout
+			return nil
 		}
-	} else {
-		// Wait indefinitely
-		<-notifyCh
-		return GetLogEntries()
 	}
+
+	<-notifyCh
+	return GetLogEntries()
 }
 
 // CancelLogWaiters cancels all waiting log listeners
@@ -257,16 +261,14 @@ func NewLoggerWithIDAndLevel(id string, level zerolog.Level) zerolog.Logger {
 // NewLogger creates a new zerolog.Logger with auto-generated ID
 func NewLogger(cb func(line string)) zerolog.Logger {
 	// Generate a unique ID for this logger instance
-	loggerCount++
-	id := fmt.Sprintf("logger_%d", loggerCount)
+	id := fmt.Sprintf("logger_%d", loggerCount.Add(1))
 	return zerolog.New(&bufferWriter{id: id}).With().Timestamp().Logger()
 }
 
 // NewLoggerWithLevel creates a new zerolog.Logger with auto-generated ID and specified level
 func NewLoggerWithLevel(level zerolog.Level, cb func(line string)) zerolog.Logger {
 	// Generate a unique ID for this logger instance
-	loggerCount++
-	id := fmt.Sprintf("logger_%d", loggerCount)
+	id := fmt.Sprintf("logger_%d", loggerCount.Add(1))
 	return zerolog.New(&bufferWriter{id: id}).Level(level).With().Timestamp().Logger()
 }
 
