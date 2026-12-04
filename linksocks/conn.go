@@ -298,7 +298,10 @@ func (c *WSConn) WriteMessage(msg BaseMessage) error {
 	if err != nil {
 		return err
 	}
-	return c.SyncWriteBinary(data)
+	if err := c.SyncWriteBinary(data); err != nil {
+		return &transportDownError{cause: err}
+	}
+	return nil
 }
 
 // SyncWriteControl performs thread-safe control message writes.

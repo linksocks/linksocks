@@ -31,6 +31,26 @@ func getFreePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
+func getFreeTCPUDPPort() (int, error) {
+	var lastErr error
+	for i := 0; i < 32; i++ {
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return 0, err
+		}
+		port := udp.LocalAddr().(*net.UDPAddr).Port
+		tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4zero, Port: port})
+		if err == nil {
+			tcp.Close()
+			udp.Close()
+			return port, nil
+		}
+		lastErr = err
+		udp.Close()
+	}
+	return 0, fmt.Errorf("unable to find a shared TCP and UDP port: %w", lastErr)
+}
+
 // createPrefixedLogger creates a zerolog.Logger with customized level prefixes
 func createPrefixedLogger(prefix string) zerolog.Logger {
 	return createPrefixedLoggerWithLevel(prefix, zerolog.InfoLevel)

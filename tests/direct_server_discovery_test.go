@@ -12,7 +12,7 @@ import (
 )
 
 func TestDirectDiscovery_ServerRendezvous_Works(t *testing.T) {
-	wsPort, err := getFreePort()
+	wsPort, err := getFreeTCPUDPPort()
 	require.NoError(t, err)
 
 	logger := createPrefixedLogger("SRV0")
