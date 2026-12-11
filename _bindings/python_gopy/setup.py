@@ -363,7 +363,7 @@ package_dir.mkdir(exist_ok=True)
 
 setup(
     name="linksockslib",
-    version="1.15.1",
+    version="1.15.2",
     description="gopy backend package for linksocks",
     long_description="gopy backend package containing the linksockslib extension.",
     long_description_content_type="text/plain",
