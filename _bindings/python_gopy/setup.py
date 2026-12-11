@@ -66,6 +66,7 @@ def build_gopy_bindings() -> None:
         "^-B$",
         "^-Wl,--build-id=sha1$",
         "^-Wl,--exclude-libs,ALL$",
+        "^-Wl,--rpath=/.*$",
         "^/.*$",
     ]
     for pat in patterns:
@@ -74,6 +75,7 @@ def build_gopy_bindings() -> None:
         else:
             allow = pat
     env["CGO_LDFLAGS_ALLOW"] = allow
+
 
     tmpdir = Path(tempfile.mkdtemp(prefix="linksockslib_build_"))
     try:
