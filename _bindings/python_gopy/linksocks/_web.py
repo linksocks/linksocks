@@ -103,16 +103,47 @@ class Web(_SnakePassthrough):
     def log(self) -> logging.Logger:
         return self._managed_logger.py_logger
 
+    def _get_optional(self, name: str):
+        try:
+            return object.__getattribute__(self, name)
+        except AttributeError:
+            return None
+
+    def _get_raw(self):
+        close_lock = self._get_optional("_close_lock")
+        if close_lock is None:
+            raise RuntimeError("web provider is closed")
+        with close_lock:
+            raw = self._get_optional("_raw")
+            if raw is None:
+                raise RuntimeError("web provider is closed")
+            return raw
+
     @property
     def host(self) -> str:
-        if self._raw:
-            self._host = self._raw.Host()
+        try:
+            raw = self._get_raw()
+        except RuntimeError:
+            return self._host
+        try:
+            self._host = raw.Host()
+        except Exception:
+            with self._close_lock:
+                if self._raw is None:
+                    return self._host
+            raise
         return self._host
 
     def wait_ready(self, timeout: Optional[DurationLike] = None) -> str:
-        if not self._raw:
-            raise RuntimeError("web provider is closed")
-        self._host = self._raw.WaitRegistered(_to_duration(timeout))
+        raw = self._get_raw()
+        try:
+            host = raw.WaitRegistered(_to_duration(timeout))
+        except Exception:
+            with self._close_lock:
+                if self._raw is None:
+                    raise RuntimeError("web provider is closed")
+            raise
+        self._host = host
         return self._host
 
     async def async_wait_ready(self, timeout: Optional[DurationLike] = None) -> str:
@@ -123,24 +154,26 @@ class Web(_SnakePassthrough):
             raise
 
     def close(self) -> None:
-        close_lock = getattr(self, "_close_lock", None)
+        close_lock = self._get_optional("_close_lock")
         if close_lock is None:
             return
         with close_lock:
-            if self._close_started:
+            if self._get_optional("_close_started"):
                 owner = False
                 raw = None
             else:
-                self._close_started = True
+                object.__setattr__(self, "_close_started", True)
                 owner = True
-                raw = getattr(self, "_raw", None)
-                self._raw = None
+                raw = self._get_optional("_raw")
+                object.__setattr__(self, "_raw", None)
         if not owner:
-            if threading.current_thread() is not getattr(self, "_callback_thread", None):
-                self._close_done.wait()
+            callback_thread = self._get_optional("_callback_thread")
+            close_done = self._get_optional("_close_done")
+            if threading.current_thread() is not callback_thread and close_done is not None:
+                close_done.wait()
             return
 
-        stop_event = getattr(self, "_callback_stop", None)
+        stop_event = self._get_optional("_callback_stop")
         if stop_event is not None:
             stop_event.set()
         try:
@@ -148,17 +181,19 @@ class Web(_SnakePassthrough):
                 raw.Close()
         finally:
             try:
-                thread = getattr(self, "_callback_thread", None)
+                thread = self._get_optional("_callback_thread")
                 if thread is not None and thread is not threading.current_thread() and thread.is_alive():
                     thread.join(timeout=1)
             finally:
-                managed_logger = getattr(self, "_managed_logger", None)
+                managed_logger = self._get_optional("_managed_logger")
                 if managed_logger is not None:
                     try:
                         managed_logger.cleanup()
                     except Exception:
                         pass
-                self._close_done.set()
+                close_done = self._get_optional("_close_done")
+                if close_done is not None:
+                    close_done.set()
     async def async_close(self) -> None:
         await asyncio.to_thread(self.close)
 

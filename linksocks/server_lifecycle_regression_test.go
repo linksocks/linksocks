@@ -187,6 +187,419 @@ func TestConnectorDisconnectNotifiesProvider(t *testing.T) {
 	require.Equal(t, channelID, disconnect.ChannelID)
 }
 
+func TestConnectorTerminalDisconnectFollowsQueuedData(t *testing.T) {
+	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	defer server.Close()
+	connector, connectorPeer := newLifecycleWebSocketPair(t)
+	provider, providerPeer := newLifecycleWebSocketPair(t)
+	connectorID, channelID := uuid.New(), uuid.New()
+	const reverseToken = "reverse"
+	const connectorToken = "connector"
+	connector.serverPrincipal = &serverChannelPrincipal{token: connectorToken, role: directClientRoleConnector}
+	provider.serverPrincipal = &serverChannelPrincipal{token: reverseToken, role: directClientRoleReverse}
+	server.clients[connectorID] = connector
+	server.clientMeta[connectorID] = &directClientMeta{
+		InternalToken: connectorToken,
+		ReverseToken:  reverseToken,
+		Role:          directClientRoleConnector,
+	}
+	server.connectorTokens[connectorToken] = reverseToken
+	server.connCache.channelIDToConnectorToken[channelID] = connectorToken
+	server.connCache.channelIDToConnector[channelID] = connector
+	server.connCache.channelIDToClient[channelID] = provider
+	od := newOrphanData()
+	server.connCache.orphanQueues[channelID] = od
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = server.connectorMessageDispatcher(ctx, connector, reverseToken, connectorID)
+	}()
+	defer func() {
+		cancel()
+		_ = connector.Close()
+		<-done
+	}()
+
+	require.NoError(t, connectorPeer.WriteMessage(DataMessage{ChannelID: channelID, Data: []byte("payload")}))
+	require.NoError(t, connectorPeer.WriteMessage(DisconnectMessage{ChannelID: channelID}))
+
+	require.Eventually(t, func() bool { return len(od.queue) == 2 }, time.Second, 10*time.Millisecond,
+		"payload and terminal disconnect were not queued")
+	first := <-od.queue
+	second := <-od.queue
+	data, ok := first.(DataMessage)
+	require.True(t, ok, "first queued message = %T, want DataMessage", first)
+	require.Equal(t, "payload", string(data.Data))
+	disconnect, ok := second.(DisconnectMessage)
+	require.True(t, ok, "second queued message = %T, want DisconnectMessage", second)
+	require.False(t, disconnect.CloseWrite)
+
+	require.NoError(t, provider.WriteMessage(first))
+	require.NoError(t, provider.WriteMessage(second))
+	require.NoError(t, providerPeer.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	firstDelivered, err := providerPeer.ReadMessage()
+	require.NoError(t, err)
+	deliveredData, ok := firstDelivered.(DataMessage)
+	require.True(t, ok, "first provider message = %T, want DataMessage", firstDelivered)
+	require.Equal(t, "payload", string(deliveredData.Data))
+	secondDelivered, err := providerPeer.ReadMessage()
+	require.NoError(t, err)
+	deliveredDisconnect, ok := secondDelivered.(DisconnectMessage)
+	require.True(t, ok, "second provider message = %T, want DisconnectMessage", secondDelivered)
+	require.Equal(t, channelID, deliveredDisconnect.ChannelID)
+
+	server.cleanupConnectorChannel(channelID)
+}
+
+func TestConnectorReturnWorkerClosesChannelAfterFailedConnectResponse(t *testing.T) {
+	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	defer server.Close()
+	serverWS, clientWS := newLifecycleWebSocketPair(t)
+	channelID := uuid.New()
+
+	server.connCache.mu.Lock()
+	server.connCache.channelIDToConnector[channelID] = serverWS
+	server.connCache.mu.Unlock()
+
+	server.bufferConnectorReturn(channelID, ConnectResponseMessage{
+		ChannelID: channelID,
+		Success:   false,
+		Error:     "connection refused",
+	}, nil)
+
+	require.NoError(t, clientWS.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	msg, err := clientWS.ReadMessage()
+	require.NoError(t, err)
+	response, ok := msg.(ConnectResponseMessage)
+	require.True(t, ok, "received %T, want ConnectResponseMessage", msg)
+	require.False(t, response.Success)
+	require.Equal(t, "connection refused", response.Error)
+
+	require.Eventually(t, func() bool {
+		server.connCache.mu.RLock()
+		defer server.connCache.mu.RUnlock()
+		_, exists := server.connCache.returnQueues[channelID]
+		return !exists
+	}, time.Second, 10*time.Millisecond, "failed connect response did not clean up its channel")
+}
+
+func TestUnsupportedHalfClosePreservesConnectorPayloadOrder(t *testing.T) {
+	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	defer server.Close()
+	connector, connectorPeer := newLifecycleWebSocketPair(t)
+	provider, providerPeer := newLifecycleWebSocketPair(t)
+	channelID := uuid.New()
+	connector.serverPrincipal = &serverChannelPrincipal{token: "connector", role: directClientRoleConnector}
+	provider.serverPrincipal = &serverChannelPrincipal{token: "reverse", role: directClientRoleReverse}
+	od := newOrphanData()
+
+	server.connCache.mu.Lock()
+	server.connCache.channelIDToConnector[channelID] = connector
+	server.connCache.channelIDToClient[channelID] = provider
+	server.connCache.orphanQueues[channelID] = od
+	server.connCache.mu.Unlock()
+
+	require.NoError(t, od.enqueue(DataMessage{ChannelID: channelID, Data: []byte("before-half-close")}, server.relay.done))
+	server.closeChannelForUnsupportedHalfClose(channelID, connector, provider)
+
+	first := <-od.queue
+	second := <-od.queue
+	data, ok := first.(DataMessage)
+	require.True(t, ok, "first queued message = %T, want DataMessage", first)
+	require.Equal(t, "before-half-close", string(data.Data))
+	disconnect, ok := second.(DisconnectMessage)
+	require.True(t, ok, "second queued message = %T, want DisconnectMessage", second)
+	require.False(t, disconnect.CloseWrite)
+	require.Equal(t, "peer does not support TCP half-close", disconnect.Error)
+
+	require.NoError(t, connectorPeer.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	connectorMessage, err := connectorPeer.ReadMessage()
+	require.NoError(t, err)
+	connectorDisconnect, ok := connectorMessage.(DisconnectMessage)
+	require.True(t, ok, "connector received %T, want DisconnectMessage", connectorMessage)
+	require.Equal(t, channelID, connectorDisconnect.ChannelID)
+
+	require.NoError(t, provider.WriteMessage(first))
+	require.NoError(t, provider.WriteMessage(second))
+	require.NoError(t, providerPeer.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	providerFirst, err := providerPeer.ReadMessage()
+	require.NoError(t, err)
+	providerData, ok := providerFirst.(DataMessage)
+	require.True(t, ok, "provider received %T, want DataMessage", providerFirst)
+	require.Equal(t, "before-half-close", string(providerData.Data))
+	providerSecond, err := providerPeer.ReadMessage()
+	require.NoError(t, err)
+	providerDisconnect, ok := providerSecond.(DisconnectMessage)
+	require.True(t, ok, "provider received %T, want DisconnectMessage", providerSecond)
+	require.Equal(t, channelID, providerDisconnect.ChannelID)
+
+	server.cleanupConnectorChannel(channelID)
+}
+
+func TestConnectorControlMessageFollowsQueuedData(t *testing.T) {
+	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	defer server.Close()
+	connector, connectorPeer := newLifecycleWebSocketPair(t)
+	provider, providerPeer := newLifecycleWebSocketPair(t)
+	connectorID, channelID := uuid.New(), uuid.New()
+	const reverseToken = "reverse"
+	const connectorToken = "connector"
+	connector.serverPrincipal = &serverChannelPrincipal{token: connectorToken, role: directClientRoleConnector}
+	provider.serverPrincipal = &serverChannelPrincipal{token: reverseToken, role: directClientRoleReverse}
+	server.clients[connectorID] = connector
+	server.clientMeta[connectorID] = &directClientMeta{
+		InternalToken: connectorToken,
+		ReverseToken:  reverseToken,
+		Role:          directClientRoleConnector,
+	}
+	server.connectorTokens[connectorToken] = reverseToken
+	server.connCache.channelIDToConnectorToken[channelID] = connectorToken
+	server.connCache.channelIDToConnector[channelID] = connector
+	server.connCache.channelIDToClient[channelID] = provider
+	od := newOrphanData()
+	server.connCache.orphanQueues[channelID] = od
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = server.connectorMessageDispatcher(ctx, connector, reverseToken, connectorID)
+	}()
+	defer func() {
+		cancel()
+		_ = connector.Close()
+		<-done
+	}()
+
+	require.NoError(t, connectorPeer.WriteMessage(DataMessage{ChannelID: channelID, Data: []byte("payload")}))
+	require.NoError(t, connectorPeer.WriteMessage(ChannelDataAckMessage{ChannelID: channelID, Sequence: 1}))
+	require.Eventually(t, func() bool { return len(od.queue) == 2 }, time.Second, 10*time.Millisecond,
+		"data and channel acknowledgement were not queued")
+
+	first := <-od.queue
+	second := <-od.queue
+	data, ok := first.(DataMessage)
+	require.True(t, ok, "first queued message = %T, want DataMessage", first)
+	require.Equal(t, "payload", string(data.Data))
+	ack, ok := second.(ChannelDataAckMessage)
+	require.True(t, ok, "second queued message = %T, want ChannelDataAckMessage", second)
+	require.Equal(t, uint64(1), ack.Sequence)
+
+	require.NoError(t, provider.WriteMessage(first))
+	require.NoError(t, provider.WriteMessage(second))
+	require.NoError(t, providerPeer.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	firstDelivered, err := providerPeer.ReadMessage()
+	require.NoError(t, err)
+	deliveredData, ok := firstDelivered.(DataMessage)
+	require.True(t, ok, "provider received %T, want DataMessage", firstDelivered)
+	require.Equal(t, "payload", string(deliveredData.Data))
+	secondDelivered, err := providerPeer.ReadMessage()
+	require.NoError(t, err)
+	deliveredAck, ok := secondDelivered.(ChannelDataAckMessage)
+	require.True(t, ok, "provider received %T, want ChannelDataAckMessage", secondDelivered)
+	require.Equal(t, uint64(1), deliveredAck.Sequence)
+
+	server.cleanupConnectorChannel(channelID)
+}
+
+func TestConnectorPumpRetriesControlMessageAfterProviderReconnect(t *testing.T) {
+	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	defer server.Close()
+	server.connectorWait = 3 * time.Second
+	server.transportGrace = 5 * time.Second
+
+	reverseToken := "reverse-control-retry"
+	connectorToken := "connector-control-retry"
+	server.mu.Lock()
+	server.tokens[reverseToken] = 0
+	server.connectorTokens[connectorToken] = reverseToken
+	server.mu.Unlock()
+
+	connector, connectorPeer := newLifecycleWebSocketPair(t)
+	connectorID := uuid.New()
+	connector.serverPrincipal = &serverChannelPrincipal{token: connectorToken, role: directClientRoleConnector}
+	server.mu.Lock()
+	server.clients[connectorID] = connector
+	server.clientMeta[connectorID] = &directClientMeta{
+		InternalToken: connectorToken,
+		ReverseToken:  reverseToken,
+		Role:          directClientRoleConnector,
+	}
+	server.mu.Unlock()
+
+	provider1, provider1Peer := newLifecycleWebSocketPair(t)
+	provider1ID := uuid.New()
+	provider1.serverPrincipal = &serverChannelPrincipal{token: reverseToken, role: directClientRoleReverse}
+	server.mu.Lock()
+	server.clients[provider1ID] = provider1
+	server.clientMeta[provider1ID] = &directClientMeta{
+		InternalToken: reverseToken,
+		Role:          directClientRoleReverse,
+	}
+	server.tokenClients[reverseToken] = []clientInfo{{ID: provider1ID, Conn: provider1}}
+	server.notifyTokenAvailabilityLocked(reverseToken)
+	server.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = server.connectorMessageDispatcher(ctx, connector, reverseToken, connectorID)
+	}()
+	defer func() {
+		cancel()
+		_ = connector.Close()
+		<-done
+	}()
+
+	channelID := uuid.New()
+	require.NoError(t, connectorPeer.WriteMessage(ConnectMessage{
+		Protocol:  "tcp",
+		Address:   "example.test",
+		Port:      443,
+		ChannelID: channelID,
+	}))
+
+	require.NoError(t, provider1Peer.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	firstBind, err := provider1Peer.ReadMessage()
+	require.NoError(t, err)
+	bind, ok := firstBind.(ConnectMessage)
+	require.True(t, ok, "first provider received %T, want ConnectMessage", firstBind)
+	require.Equal(t, channelID, bind.ChannelID)
+
+	require.NoError(t, provider1.Close())
+	server.cleanupConnection(provider1ID, reverseToken)
+	require.NoError(t, connectorPeer.WriteMessage(ChannelDataAckMessage{ChannelID: channelID, Sequence: 7}))
+	require.Eventually(t, func() bool {
+		return server.GetConnectorWaitCount(reverseToken) > 0
+	}, time.Second, 10*time.Millisecond, "pump did not wait for a replacement provider")
+
+	provider2, provider2Peer := newLifecycleWebSocketPair(t)
+	provider2ID := uuid.New()
+	provider2.serverPrincipal = &serverChannelPrincipal{token: reverseToken, role: directClientRoleReverse}
+	server.mu.Lock()
+	server.clients[provider2ID] = provider2
+	server.clientMeta[provider2ID] = &directClientMeta{
+		InternalToken: reverseToken,
+		Role:          directClientRoleReverse,
+	}
+	server.tokenClients[reverseToken] = append(server.tokenClients[reverseToken], clientInfo{ID: provider2ID, Conn: provider2})
+	server.notifyTokenAvailabilityLocked(reverseToken)
+	server.mu.Unlock()
+
+	require.NoError(t, provider2Peer.conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	secondBind, err := provider2Peer.ReadMessage()
+	require.NoError(t, err)
+	rebind, ok := secondBind.(ConnectMessage)
+	require.True(t, ok, "replacement provider received %T, want ConnectMessage", secondBind)
+	require.Equal(t, channelID, rebind.ChannelID)
+
+	retriedControl, err := provider2Peer.ReadMessage()
+	require.NoError(t, err)
+	ack, ok := retriedControl.(ChannelDataAckMessage)
+	require.True(t, ok, "replacement provider received %T, want ChannelDataAckMessage", retriedControl)
+	require.Equal(t, uint64(7), ack.Sequence)
+
+	server.cleanupConnectorChannel(channelID)
+}
+
+func TestMessageDispatcherBackpressureIsChannelScoped(t *testing.T) {
+	oldWait := sharedDispatcherBackpressureWait
+	sharedDispatcherBackpressureWait = 20 * time.Millisecond
+	defer func() { sharedDispatcherBackpressureWait = oldWait }()
+
+	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	defer server.Close()
+	ws, peer := newLifecycleWebSocketPair(t)
+	clientID := uuid.New()
+	principal := &serverChannelPrincipal{token: "forward", role: directClientRoleForward}
+	ws.serverPrincipal = principal
+	server.mu.Lock()
+	server.clients[clientID] = ws
+	server.clientMeta[clientID] = &directClientMeta{InternalToken: "forward", Role: directClientRoleForward}
+	server.mu.Unlock()
+
+	blockedChannelID := uuid.New()
+	activeChannelID := uuid.New()
+	server.relay.serverChannelOwners.Store(blockedChannelID, principal)
+	server.relay.serverChannelOwners.Store(activeChannelID, principal)
+	blockedQueue := make(chan BaseMessage, 1)
+	blockedQueue <- DataMessage{ChannelID: blockedChannelID, Data: []byte("occupied")}
+	activeQueue := make(chan BaseMessage, 1)
+	server.relay.messageQueues.Store(blockedChannelID, blockedQueue)
+	server.relay.messageQueues.Store(activeChannelID, activeQueue)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dispatchDone := make(chan struct{})
+	go func() {
+		defer close(dispatchDone)
+		_ = server.messageDispatcher(ctx, ws, clientID)
+	}()
+	defer func() {
+		cancel()
+		_ = ws.Close()
+		<-dispatchDone
+	}()
+
+	require.NoError(t, peer.WriteMessage(DataMessage{ChannelID: blockedChannelID, Data: []byte("overflow")}))
+	require.NoError(t, peer.WriteMessage(DataMessage{ChannelID: activeChannelID, Data: []byte("deliver")}))
+
+	select {
+	case message := <-activeQueue:
+		data, ok := message.(DataMessage)
+		require.True(t, ok, "active channel received %T, want DataMessage", message)
+		require.Equal(t, "deliver", string(data.Data))
+	case <-time.After(time.Second):
+		t.Fatal("a saturated channel blocked delivery to another channel on the same WebSocket")
+	}
+
+	_, exists := server.relay.messageQueues.Load(blockedChannelID)
+	require.False(t, exists, "the overloaded channel was not terminated")
+}
+
+func TestServerCloseClosesConnectorQueues(t *testing.T) {
+	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	orphan := newOrphanData()
+	returnPath := newOrphanData()
+	orphan.timer = time.AfterFunc(time.Hour, func() {})
+	returnPath.timer = time.AfterFunc(time.Hour, func() {})
+	channelID := uuid.New()
+
+	server.connCache.mu.Lock()
+	server.connCache.orphanQueues[channelID] = orphan
+	server.connCache.returnQueues[channelID] = returnPath
+	server.connCache.channelIDToClient[channelID] = &WSConn{}
+	server.connCache.channelIDToConnector[channelID] = &WSConn{}
+	server.connCache.channelIDToConnectorToken[channelID] = "connector"
+	server.connCache.tokenCache["reverse"] = []uuid.UUID{channelID}
+	server.connCache.pumpActive[channelID] = true
+	server.connCache.mu.Unlock()
+
+	server.Close()
+
+	for name, od := range map[string]*orphanData{"orphan": orphan, "return": returnPath} {
+		select {
+		case <-od.done:
+		default:
+			t.Fatalf("%s queue was not closed during server shutdown", name)
+		}
+		require.True(t, od.closed, "%s queue remained open", name)
+		require.False(t, od.timer.Stop(), "%s queue timer was not stopped", name)
+	}
+
+	server.connCache.mu.RLock()
+	defer server.connCache.mu.RUnlock()
+	require.Empty(t, server.connCache.orphanQueues)
+	require.Empty(t, server.connCache.returnQueues)
+	require.Empty(t, server.connCache.channelIDToClient)
+	require.Empty(t, server.connCache.channelIDToConnector)
+	require.Empty(t, server.connCache.channelIDToConnectorToken)
+	require.Empty(t, server.connCache.tokenCache)
+	require.Empty(t, server.connCache.pumpActive)
+}
+
 func TestConnectorChannelCleanupRemovesTokenIndex(t *testing.T) {
 	server := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
 	defer server.Close()

@@ -8,10 +8,11 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 
-from setuptools import setup, find_packages
+from setuptools import setup, Distribution
 from setuptools.command.build_py import build_py as _build_py
 from setuptools.command.sdist import sdist as _sdist
 
@@ -31,63 +32,18 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, check=True)
 
 
-def ensure_go_sources(dst: Path) -> None:
-    zone_dst = dst.parent / "zone"
-    if (dst / "_python.go").exists() and (here / "go.mod").exists() and zone_dst.exists():
-        return
-    if not (project_root / "go.mod").exists():
-        raise RuntimeError("Cannot find project root go.mod")
-
-    dst.mkdir(parents=True, exist_ok=True)
-    src_dir = project_root / "linksocks"
-    if not src_dir.exists():
-        raise RuntimeError("Cannot find linksocks Go sources")
-    for go_file in src_dir.glob("*.go"):
-        shutil.copy2(go_file, dst / go_file.name)
-
-    zone_src = project_root / "linksocks" / "zone"
-    if not zone_src.exists():
-        raise RuntimeError("Cannot find zone Go sources")
-    zone_dst.mkdir(parents=True, exist_ok=True)
-    for go_file in zone_src.glob("*.go"):
-        if not go_file.name.endswith("_test.go"):
-            shutil.copy2(go_file, zone_dst / go_file.name)
-
-
-def ensure_embedded_go_mod_files() -> None:
-    for f in ["go.mod", "go.sum"]:
-        dst = here / f
-        if dst.exists():
-            continue
-        src = project_root / f
-        if not src.exists():
-            raise RuntimeError(f"Cannot find {f} for embedded build")
-        shutil.copy2(src, dst)
-
-
-def cleanup_embedded_go_mod_files() -> None:
-    for f in ["go.mod", "go.sum"]:
-        p = here / f
-        try:
-            p.unlink()
-        except FileNotFoundError:
-            pass
-
-
 def select_go_package_dir() -> tuple[Path, Path]:
+    embedded_pkg = here / "gopybridge"
+    if (
+        (here / "go.mod").exists()
+        and (here / "linksocks" / "_python.go").exists()
+        and (embedded_pkg / "bridge.go").exists()
+    ):
+        return embedded_pkg, here
     src_pkg = project_root / "_bindings" / "python_gopy" / "gopybridge"
     if (project_root / "go.mod").exists() and (src_pkg / "bridge.go").exists():
-        # Ensure we don't shadow the repo module with an embedded go.mod under _bindings/python_gopy.
-        cleanup_embedded_go_mod_files()
         return src_pkg, project_root
-
-    embedded_pkg = here / "gopybridge"
-    ensure_embedded_go_mod_files()
-    embedded_pkg.mkdir(parents=True, exist_ok=True)
-    ensure_go_sources(here / "linksocks")
-    if not (embedded_pkg / "bridge.go").exists():
-        raise RuntimeError("Cannot find gopy bridge Go source")
-    return embedded_pkg, here
+    raise RuntimeError("Cannot find gopy bridge Go sources")
 
 
 def build_gopy_bindings() -> None:
@@ -96,6 +52,8 @@ def build_gopy_bindings() -> None:
 
     env = os.environ.copy()
     env["GOFLAGS"] = (env.get("GOFLAGS", "") + " -buildvcs=false").strip()
+    env["GOWORK"] = "off"
+
     env["CGO_ENABLED"] = "1"
     gomod = go_cwd / "go.mod"
     if gomod.exists():
@@ -106,6 +64,8 @@ def build_gopy_bindings() -> None:
     allow = env.get("CGO_LDFLAGS_ALLOW", "").strip()
     patterns = [
         "^-B$",
+        "^-Wl,--build-id=sha1$",
+        "^-Wl,--exclude-libs,ALL$",
         "^/.*$",
     ]
     for pat in patterns:
@@ -128,8 +88,7 @@ def build_gopy_bindings() -> None:
         gopy_version = os.environ.get("LINKSOCKSLIB_GOPY_VERSION", "v0.5.0")
         go_env = env.copy()
         go_env["GOBIN"] = str(scripts_dir)
-        go_env["GOCACHE"] = str(tmpdir / "gocache")
-        go_env["GOMODCACHE"] = str(tmpdir / "gomodcache")
+        # Reuse the Go caches configured by the caller.
 
         # Install gopy as a Go tool. The PyPI 'gopy' package is not executable via `python -m gopy`.
         run(["go", "install", f"github.com/go-python/gopy@{gopy_version}"], env=go_env)
@@ -160,6 +119,7 @@ def build_gopy_bindings() -> None:
         run(cmd, cwd=go_cwd, env=gopy_env)
 
         patch_generated_bindings(out_dir)
+        rebuild_patched_extension(out_dir, env)
 
         init_py = out_dir / "__init__.py"
         if not init_py.exists():
@@ -168,16 +128,36 @@ def build_gopy_bindings() -> None:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def rebuild_patched_extension(out_dir: Path, env: dict[str, str]) -> None:
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    if not suffix:
+        raise RuntimeError("Cannot determine Python extension suffix")
+    args = ["go", "build", "-mod=mod", "-buildmode=c-shared"]
+    with tempfile.TemporaryDirectory(prefix="linksockslib_exports_") as directory:
+        system = platform.system()
+        if system == "Linux":
+            exports = Path(directory) / "exports.map"
+            exports.write_text("{ global: PyInit__linksockslib; local: *; };\n", encoding="ascii")
+            args.append(f"-ldflags=-extldflags=-Wl,--version-script={exports}")
+        elif system == "Darwin":
+            exports = Path(directory) / "exports.txt"
+            exports.write_text("_PyInit__linksockslib\n", encoding="ascii")
+            args.append(f"-ldflags=-extldflags=-Wl,-exported_symbols_list,{exports}")
+        args.extend(["-o", str(out_dir / ("_linksockslib" + suffix)), "."])
+        run(args, cwd=out_dir, env=env)
+
+
 def patch_generated_bindings(out_dir: Path) -> None:
     go_file = out_dir / "linksockslib.go"
     if not go_file.exists():
-        return
+        raise RuntimeError("gopy did not generate Go bindings")
 
     source = go_file.read_text(encoding="utf-8")
     helper = '''func setPyRuntimeError(msg string) *C.char {
 	estr := C.CString(msg)
 	C.PyErr_SetString(C.PyExc_RuntimeError, estr)
-	return estr
+	C.free(unsafe.Pointer(estr))
+	return nil
 }
 
 // --- generated code for package: linksockslib below: ---
@@ -186,136 +166,176 @@ def patch_generated_bindings(out_dir: Path) -> None:
     if "func setPyRuntimeError(msg string) *C.char" not in source and marker in source:
         source = source.replace(marker, helper, 1)
 
-    changed = False
+    export_pattern = r'(?m)^//export [^\n]*\nfunc (\w+)\('
+    original_exports = sorted(re.findall(export_pattern, source))
     replacements = [
         (
-            r'//export linksocks_Client_WaitReady\nfunc linksocks_Client_WaitReady\(_handle CGoHandle, ctx CGoHandle, timeout C\.longlong\) \*C\.char \{\n(?:.|\n)*?\n\}\n\n//export linksocks_Client_Close',
+            r'^//export [^\n]*\nfunc linksocks_Client_WaitReady\(_handle CGoHandle, ctx CGoHandle, timeout C\.longlong\) \*C\.char \{\n.*?^\}',
             '''//export linksocks_Client_WaitReady
-func linksocks_Client_WaitReady(_handle CGoHandle, ctx CGoHandle, timeout C.longlong) (ret *C.char) {
+func linksocks_Client_WaitReady(_handle CGoHandle, ctx CGoHandle, timeout C.longlong) *C.char {
 	_saved_thread := C.PyEval_SaveThread()
-	defer func() {
-		C.PyEval_RestoreThread(_saved_thread)
-		if r := recover(); r != nil {
-            ret = setPyRuntimeError(fmt.Sprintf("panic in Client.WaitReady: %v", r))
+	var waitErr error
+	var panicValue interface{}
+	func() {
+		defer func() { panicValue = recover() }()
+		vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Client")
+		if __err != nil {
+			waitErr = __err
+			return
 		}
+		waitErr = gopyh.Embed(vifc, reflect.TypeOf(linksocks.Client{})).(*linksocks.Client).WaitReady(ptrFromHandle_context_Context(ctx), time.Duration(int64(timeout)))
 	}()
-    vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Client")
-	if __err != nil {
-		return setPyRuntimeError(__err.Error())
+	C.PyEval_RestoreThread(_saved_thread)
+	if panicValue != nil {
+		return setPyRuntimeError(fmt.Sprintf("panic in Client.WaitReady: %v", panicValue))
 	}
-    __err = gopyh.Embed(vifc, reflect.TypeOf(linksocks.Client{})).(*linksocks.Client).WaitReady(ptrFromHandle_context_Context(ctx), time.Duration(int64(timeout)))
-	if __err != nil {
-		return setPyRuntimeError(__err.Error())
+	if waitErr != nil {
+		return setPyRuntimeError(waitErr.Error())
 	}
 	return C.CString("")
-}
-
-//export linksocks_LinkSocksClient_Connect''',
+}''',
         ),
         (
-            r'//export linksocks_Client_Close\nfunc linksocks_Client_Close\(_handle CGoHandle, goRun C\.char\) \{\n(?:.|\n)*?\n\}\n\n//export linksocks_Client_AddConnector',
+            r'^//export [^\n]*\nfunc linksocks_Client_Close\(_handle CGoHandle, goRun C\.char\) \{\n.*?^\}',
             '''//export linksocks_Client_Close
 func linksocks_Client_Close(_handle CGoHandle, goRun C.char) {
 	_saved_thread := C.PyEval_SaveThread()
-	defer func() {
-		C.PyEval_RestoreThread(_saved_thread)
-		if r := recover(); r != nil {
-            setPyRuntimeError(fmt.Sprintf("panic in Client.Close: %v", r))
+	var closeErr error
+	var panicValue interface{}
+	func() {
+		defer func() { panicValue = recover() }()
+		vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Client")
+		if __err != nil {
+			closeErr = __err
+			return
+		}
+		client := gopyh.Embed(vifc, reflect.TypeOf(linksocks.Client{})).(*linksocks.Client)
+		if boolPyToGo(goRun) {
+			go client.Close()
+		} else {
+			client.Close()
 		}
 	}()
-    vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Client")
-	if __err != nil {
-		setPyRuntimeError(__err.Error())
+	C.PyEval_RestoreThread(_saved_thread)
+	if panicValue != nil {
+		setPyRuntimeError(fmt.Sprintf("panic in Client.Close: %v", panicValue))
 		return
 	}
-	if boolPyToGo(goRun) {
-        go gopyh.Embed(vifc, reflect.TypeOf(linksocks.Client{})).(*linksocks.Client).Close()
-	} else {
-        gopyh.Embed(vifc, reflect.TypeOf(linksocks.Client{})).(*linksocks.Client).Close()
+	if closeErr != nil {
+		setPyRuntimeError(closeErr.Error())
 	}
-}
-
-//export linksocks_LinkSocksClient_AddConnector''',
+}''',
         ),
         (
-            r'//export linksocks_Server_WaitReady\nfunc linksocks_Server_WaitReady\(_handle CGoHandle, ctx CGoHandle, timeout C\.longlong\) \*C\.char \{\n(?:.|\n)*?\n\}\n\n//export linksocks_Server_Close',
+            r'^//export [^\n]*\nfunc linksocks_Server_WaitReady\(_handle CGoHandle, ctx CGoHandle, timeout C\.longlong\) \*C\.char \{\n.*?^\}',
             '''//export linksocks_Server_WaitReady
-func linksocks_Server_WaitReady(_handle CGoHandle, ctx CGoHandle, timeout C.longlong) (ret *C.char) {
+func linksocks_Server_WaitReady(_handle CGoHandle, ctx CGoHandle, timeout C.longlong) *C.char {
 	_saved_thread := C.PyEval_SaveThread()
-	defer func() {
-		C.PyEval_RestoreThread(_saved_thread)
-		if r := recover(); r != nil {
-            ret = setPyRuntimeError(fmt.Sprintf("panic in Server.WaitReady: %v", r))
+	var waitErr error
+	var panicValue interface{}
+	func() {
+		defer func() { panicValue = recover() }()
+		vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Server")
+		if __err != nil {
+			waitErr = __err
+			return
 		}
+		waitErr = gopyh.Embed(vifc, reflect.TypeOf(linksocks.Server{})).(*linksocks.Server).WaitReady(ptrFromHandle_context_Context(ctx), time.Duration(int64(timeout)))
 	}()
-    vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Server")
-	if __err != nil {
-		return setPyRuntimeError(__err.Error())
+	C.PyEval_RestoreThread(_saved_thread)
+	if panicValue != nil {
+		return setPyRuntimeError(fmt.Sprintf("panic in Server.WaitReady: %v", panicValue))
 	}
-    __err = gopyh.Embed(vifc, reflect.TypeOf(linksocks.Server{})).(*linksocks.Server).WaitReady(ptrFromHandle_context_Context(ctx), time.Duration(int64(timeout)))
-	if __err != nil {
-		return setPyRuntimeError(__err.Error())
+	if waitErr != nil {
+		return setPyRuntimeError(waitErr.Error())
 	}
 	return C.CString("")
-}
-
-//export linksocks_LinkSocksServer_Close''',
+}''',
         ),
         (
-            r'//export linksocks_Server_Close\nfunc linksocks_Server_Close\(_handle CGoHandle, goRun C\.char\) \{\n(?:.|\n)*?\n\}\n\n//export linksocks_Server_GetClientCount',
+            r'^//export [^\n]*\nfunc linksocks_Server_Close\(_handle CGoHandle, goRun C\.char\) \{\n.*?^\}',
             '''//export linksocks_Server_Close
 func linksocks_Server_Close(_handle CGoHandle, goRun C.char) {
 	_saved_thread := C.PyEval_SaveThread()
-	defer func() {
-		C.PyEval_RestoreThread(_saved_thread)
-		if r := recover(); r != nil {
-            setPyRuntimeError(fmt.Sprintf("panic in Server.Close: %v", r))
+	var closeErr error
+	var panicValue interface{}
+	func() {
+		defer func() { panicValue = recover() }()
+		vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Server")
+		if __err != nil {
+			closeErr = __err
+			return
+		}
+		server := gopyh.Embed(vifc, reflect.TypeOf(linksocks.Server{})).(*linksocks.Server)
+		if boolPyToGo(goRun) {
+			go server.Close()
+		} else {
+			server.Close()
 		}
 	}()
-    vifc, __err := gopyh.VarFromHandleTry((gopyh.CGoHandle)(_handle), "*linksocks.Server")
-	if __err != nil {
-		setPyRuntimeError(__err.Error())
+	C.PyEval_RestoreThread(_saved_thread)
+	if panicValue != nil {
+		setPyRuntimeError(fmt.Sprintf("panic in Server.Close: %v", panicValue))
 		return
 	}
-	if boolPyToGo(goRun) {
-        go gopyh.Embed(vifc, reflect.TypeOf(linksocks.Server{})).(*linksocks.Server).Close()
-	} else {
-        gopyh.Embed(vifc, reflect.TypeOf(linksocks.Server{})).(*linksocks.Server).Close()
+	if closeErr != nil {
+		setPyRuntimeError(closeErr.Error())
 	}
-}
-
-//export linksocks_LinkSocksServer_GetClientCount''',
+}''',
         ),
     ]
     for pattern, replacement in replacements:
-        new_source, count = re.subn(pattern, replacement, source, count=1, flags=re.S)
-        if count:
-            source = new_source
-            changed = True
+        source, count = re.subn(pattern, lambda _: replacement, source, flags=re.M | re.S)
+        if count != 1:
+            raise RuntimeError(f"Cannot patch generated gopy binding: {pattern}")
 
-    if changed:
-        go_file.write_text(source, encoding="utf-8")
+    if sorted(re.findall(export_pattern, source)) != original_exports:
+        raise RuntimeError("Patching gopy bindings changed the exported function set")
+    go_file.write_text(source, encoding="utf-8")
 
+    c_file = out_dir / "linksockslib.c"
+    if not c_file.exists():
+        raise RuntimeError("gopy did not generate C bindings")
+    c_source = c_file.read_text(encoding="utf-8")
+    original = c_source
+    if "#include <stdlib.h>" not in c_source:
+        c_source = c_source.replace(
+            "#include <stddef.h>",
+            "#include <stddef.h>\n#include <stdlib.h>",
+            1,
+        )
+    c_source = re.sub(
+        r'(    if \(PyErr_Occurred\(\)\) \{\n)(        return NULL;\n    \}\n    py_retval = Py_BuildValue\(\(char \*\) "s", retval\);\n)',
+        r'\1        free(retval);\n\2',
+        c_source,
+    )
+    c_source = re.sub(
+        r'(py_retval = Py_BuildValue\(\(char \*\) "s", retval\);\r?\n)([ \t]*return py_retval;)',
+        r'\1    free(retval);\n\2',
+        c_source,
+    )
+    if c_source != original:
+        c_file.write_text(c_source, encoding="utf-8")
 
 class SdistWithGoSources(_sdist):
-    def run(self):
-        module_files = [here / "go.mod", here / "go.sum"]
-        source_dirs = [here / "linksocks", here / "zone"]
-        existing_files = {
-            path for path in module_files + [p for directory in source_dirs for p in directory.glob("*.go")]
-            if path.exists()
-        }
-        created_zone_src = not (here / "zone").exists()
-        try:
-            ensure_embedded_go_mod_files()
-            ensure_go_sources(here / "linksocks")
-            super().run()
-        finally:
-            for path in module_files + [p for directory in source_dirs for p in directory.glob("*.go")]:
-                if path not in existing_files:
-                    path.unlink()
-            if created_zone_src and (here / "zone").exists():
-                (here / "zone").rmdir()
+    def make_release_tree(self, base_dir, files):
+        super().make_release_tree(base_dir, files)
+        _, module_dir = select_go_package_dir()
+        source = module_dir / "linksocks"
+        release_dir = Path(base_dir)
+        for name in ("go.mod", "go.sum"):
+            target = release_dir / name
+            if target.exists():
+                target.unlink()
+            shutil.copy2(module_dir / name, target)
+        for go_file in source.rglob("*.go"):
+            if go_file.name.endswith("_test.go"):
+                continue
+            target = release_dir / "linksocks" / go_file.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target.unlink()
+            shutil.copy2(go_file, target)
 
 
 class BuildGopyOnBuildPy(_build_py):
@@ -329,6 +349,16 @@ if _editable_wheel is not None:
             build_gopy_bindings()
             super().run()
 
+class BinaryDistribution(Distribution):
+    def has_ext_modules(self):
+        return True
+
+
+package_dir = here / "linksockslib"
+package_dir.mkdir(exist_ok=True)
+(package_dir / "__init__.py").touch(exist_ok=True)
+
+
 setup(
     name="linksockslib",
     version="1.15.1",
@@ -338,13 +368,12 @@ setup(
     author="jackzzs",
     url="https://github.com/linksocks/linksocks",
     license="MIT",
-    # Ensure package discovery works under PEP 517/660 (editable installs).
-    # Otherwise, find_packages() may see no packages and pip installs nothing.
-    packages=find_packages(include=["linksockslib", "linksockslib.*", "linksocks", "linksocks.*"]),
+    packages=["linksocks", "linksockslib"],
     package_data={
-        "linksockslib": ["*.py", "*.so", "*.pyd", "*.dll", "*.dylib", "*.h", "*.c", "*.go"],
+        "linksockslib": ["_linksockslib" + sysconfig.get_config_var("EXT_SUFFIX")],
     },
-    include_package_data=True,
+    include_package_data=False,
+    distclass=BinaryDistribution,
     python_requires=">=3.9",
     extras_require={
         "dev": [

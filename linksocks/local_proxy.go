@@ -97,6 +97,9 @@ func detectLocalProxyProtocol(reader *bufio.Reader) (localProxyProtocol, error) 
 // HandleLocalProxyRequest accepts either SOCKS5 or HTTP proxy clients on the
 // same TCP port. Protocol selection is based on the first byte of the stream.
 func (r *Relay) HandleLocalProxyRequest(ctx context.Context, ws MessageWriter, conn net.Conn, username string, password string) error {
+	beginProxyHandshake(ctx, conn)
+	defer releaseProxyHandshake(ctx)
+
 	buffered := newBufferedConn(conn)
 	protocol, err := detectLocalProxyProtocol(buffered.Reader())
 	if err != nil {
@@ -118,6 +121,13 @@ func (r *Relay) HandleLocalProxyRequest(ctx context.Context, ws MessageWriter, c
 // RefuseLocalProxyRequest rejects a client on the hybrid local proxy port when
 // no backend tunnel is available. The refusal format matches the detected protocol.
 func (r *Relay) RefuseLocalProxyRequest(conn net.Conn, socksReason byte) error {
+	return r.refuseLocalProxyRequest(context.Background(), conn, socksReason)
+}
+
+func (r *Relay) refuseLocalProxyRequest(ctx context.Context, conn net.Conn, socksReason byte) error {
+	beginProxyHandshake(ctx, conn)
+	defer releaseProxyHandshake(ctx)
+
 	buffered := newBufferedConn(conn)
 	protocol, err := detectLocalProxyProtocol(buffered.Reader())
 	if err != nil {
@@ -233,6 +243,9 @@ func (r *Relay) refuseHTTPProxy(conn net.Conn, statusCode int, message string) e
 // HandleHTTPProxyRequest handles inbound HTTP proxy traffic (CONNECT and
 // absolute-form HTTP requests) on the hybrid local proxy port.
 func (r *Relay) HandleHTTPProxyRequest(ctx context.Context, ws MessageWriter, conn *bufferedConn, username string, password string) error {
+	beginProxyHandshake(ctx, conn)
+	defer releaseProxyHandshake(ctx)
+
 	request, err := http.ReadRequest(conn.Reader())
 	if err != nil {
 		_ = conn.Close()
@@ -253,12 +266,12 @@ func (r *Relay) HandleHTTPProxyRequest(ctx context.Context, ws MessageWriter, co
 		}
 	}
 
+	completeProxyHandshake(ctx, conn)
 	if request.Method == http.MethodConnect {
 		return r.handleHTTPConnect(ctx, ws, conn, request)
 	}
 	return r.handleHTTPAbsoluteRequest(ctx, ws, conn, request)
 }
-
 func (r *Relay) authenticateHTTPProxy(request *http.Request, expectedUsername string, expectedPassword string) error {
 	authorizationHeader := request.Header.Get("Proxy-Authorization")
 	if authorizationHeader == "" {

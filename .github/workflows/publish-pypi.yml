@@ -27,105 +27,85 @@ jobs:
 
       - name: Resolve tag commit
         id: tag_commit
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          echo "sha=$(git rev-list -n 1 ${{ github.event.release.tag_name }})" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          SHA=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
-      # The wheels and the sdist are built by the tag-triggered "Build Python
-      # Bindings" run (workflow file python-tests.yml). Publishing a release
-      # right after its tag was pushed raced that build: every download below
-      # found nothing and the job failed at "List distributions". Wait for the
-      # run of this tag to finish before downloading anything.
       - name: Wait for the bindings build of this tag
+        id: bindings_run
         timeout-minutes: 70
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
           SHA: ${{ steps.tag_commit.outputs.sha }}
         run: |
+          set -euo pipefail
+          RUN_ID=""
           for i in $(seq 1 60); do
-            RESULT=$(gh run list --workflow=python-tests.yml --commit="$SHA" --limit=20 \
-              --json status,conclusion,headBranch \
-              --jq "[.[] | select(.headBranch == \"$TAG\")][0] | \"\(.status) \(.conclusion)\"")
-            echo "Build Python Bindings for $TAG: $RESULT"
-            case "$RESULT" in
-              "completed success")
-                exit 0
-                ;;
-              completed*)
-                echo "::error::Build Python Bindings ended as '$RESULT'; there are no artifacts to publish"
-                exit 1
-                ;;
-            esac
+            if [ -z "$RUN_ID" ]; then
+              RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow=python-tests.yml \
+                --event push --commit "$SHA" --limit 100 --json databaseId,headBranch,headSha,event \
+                | jq -r --arg tag "$TAG" --arg sha "$SHA" \
+                  '[.[] | select(.headBranch == $tag and .headSha == $sha and .event == "push")][0].databaseId // empty')
+            fi
+            if [ -n "$RUN_ID" ]; then
+              RESULT=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status,conclusion \
+                --jq '"\(.status) \(.conclusion)"')
+              echo "Bindings run $RUN_ID for $TAG ($SHA): $RESULT"
+              case "$RESULT" in
+                "completed success")
+                  echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+                  exit 0
+                  ;;
+                completed*)
+                  echo "::error::Bindings build $RUN_ID ended as '$RESULT'"
+                  exit 1
+                  ;;
+              esac
+            fi
             sleep 60
           done
           echo "::error::Timed out waiting for Build Python Bindings on $TAG"
           exit 1
 
-      - name: Download combined Linux x64 wheels
-        uses: dawidd6/action-download-artifact@v11
-        with:
-          workflow: python-tests.yml
-          workflow_conclusion: success
-          commit: ${{ steps.tag_commit.outputs.sha }}
-          name: wheels-linux-x64
-          path: dist/
-          check_artifacts: false
-          if_no_artifact_found: ignore
+      - name: Download all required distributions from the selected run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.bindings_run.outputs.run_id }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p dist
+          VERSION="${TAG#v}"
+          for artifact in wheels-linux-x64 wheels-linux-arm64 wheels-windows-amd64 wheels-macos-x64 wheels-macos-arm64 source-dist; do
+            target="$RUNNER_TEMP/python-distributions/$artifact"
+            mkdir -p "$target"
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$target"
+            case "$artifact" in
+              wheels-linux-x64) files=("$target"/linksocks-"$VERSION"-*-*manylinux*x86_64.whl) ;;
+              wheels-linux-arm64) files=("$target"/linksocks-"$VERSION"-*-*manylinux*aarch64.whl) ;;
+              wheels-windows-amd64) files=("$target"/linksocks-"$VERSION"-*-win_amd64.whl) ;;
+              wheels-macos-x64) files=("$target"/linksocks-"$VERSION"-*-macosx*x86_64.whl) ;;
+              wheels-macos-arm64) files=("$target"/linksocks-"$VERSION"-*-macosx*arm64.whl) ;;
+              source-dist) files=("$target"/linksocks-"$VERSION".tar.gz) ;;
+            esac
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "::error::Missing distribution for $artifact ($TAG)"
+              exit 1
+            fi
+            for file in "${files[@]}"; do
+              if [ ! -s "$file" ] || [ -e "dist/${file##*/}" ]; then
+                echo "::error::Empty or duplicate distribution: $file"
+                exit 1
+              fi
+              cp "$file" dist/
+            done
+          done
 
-      - name: Download combined Linux arm64 wheels
-        uses: dawidd6/action-download-artifact@v11
-        with:
-          workflow: python-tests.yml
-          workflow_conclusion: success
-          commit: ${{ steps.tag_commit.outputs.sha }}
-          name: wheels-linux-arm64
-          path: dist/
-          check_artifacts: false
-          if_no_artifact_found: ignore
-
-      - name: Download Windows wheels
-        uses: dawidd6/action-download-artifact@v11
-        with:
-          workflow: python-tests.yml
-          workflow_conclusion: success
-          commit: ${{ steps.tag_commit.outputs.sha }}
-          name: wheels-windows-amd64
-          path: dist/
-          check_artifacts: false
-          if_no_artifact_found: ignore
-
-      - name: Download macOS x64 wheels
-        uses: dawidd6/action-download-artifact@v11
-        with:
-          workflow: python-tests.yml
-          workflow_conclusion: success
-          commit: ${{ steps.tag_commit.outputs.sha }}
-          name: wheels-macos-x64
-          path: dist/
-          check_artifacts: false
-          if_no_artifact_found: ignore
-
-      - name: Download macOS arm64 wheels
-        uses: dawidd6/action-download-artifact@v11
-        with:
-          workflow: python-tests.yml
-          workflow_conclusion: success
-          commit: ${{ steps.tag_commit.outputs.sha }}
-          name: wheels-macos-arm64
-          path: dist/
-          check_artifacts: false
-          if_no_artifact_found: ignore
-
-      - name: Download source distribution
-        uses: dawidd6/action-download-artifact@v11
-        with:
-          workflow: python-tests.yml
-          workflow_conclusion: success
-          commit: ${{ steps.tag_commit.outputs.sha }}
-          name: source-dist
-          path: dist/
-          check_artifacts: true
-          if_no_artifact_found: error
 
       - name: List distributions
         run: |

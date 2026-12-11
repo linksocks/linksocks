@@ -185,75 +185,162 @@ func TestDrainConnectorReturnPreservesOrder(t *testing.T) {
 	for _, s := range []string{"A", "B", "C"} {
 		od.queue <- DataMessage{ChannelID: chID, Data: []byte(s)}
 	}
+	target := &WSConn{conn: serverWS}
 	srv.connCache.mu.Lock()
 	srv.connCache.returnQueues[chID] = od
+	srv.connCache.channelIDToConnector[chID] = target
 	srv.connCache.mu.Unlock()
 
-	// Kill the transport so the drain's first write fails and gets requeued.
 	_ = cli.UnderlyingConn().Close()
+	srv.drainConnectorReturn(chID, target)
 
-	srv.drainConnectorReturn(chID, &WSConn{conn: serverWS})
+	deadline := time.Now().Add(time.Second)
+	for len(od.queue) != 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(od.queue) != 3 {
+		t.Fatalf("buffered queue length = %d, want all 3 messages requeued", len(od.queue))
+	}
 
-	var got []string
-	srv.connCache.mu.Lock()
-	for {
-		select {
-		case m := <-od.queue:
-			got = append(got, string(m.(DataMessage).Data))
-		default:
-			srv.connCache.mu.Unlock()
-			// Whatever the drain delivered successfully, the messages left
-			// in the queue must keep their original relative order.
-			if !isSubsequenceOf(got, []string{"A", "B", "C"}) {
-				t.Fatalf("drain reordered buffered data: remaining %v is not a subsequence of [A B C]: failed write must not rejoin at the tail", got)
-			}
+	od.sendMu.Lock()
+	remaining := drainQueue(od.queue)
+	od.sendMu.Unlock()
+	want := []string{"A", "B", "C"}
+	if len(remaining) != len(want) {
+		t.Fatalf("remaining message count = %d, want %d", len(remaining), len(want))
+	}
+	for i, msg := range remaining {
+		data, ok := msg.(DataMessage)
+		if !ok || string(data.Data) != want[i] {
+			t.Fatalf("message %d = %#v, want %q", i, msg, want[i])
+		}
+	}
+}
+
+func TestConnectorReturnWorkerForwardsDataAfterQueueBecomesIdle(t *testing.T) {
+	srv := NewLinkSocksServer(&ServerOption{Logger: zerolog.Nop()})
+	defer srv.Close()
+
+	up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	var serverWS *websocket.Conn
+	upgraded := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
 			return
 		}
+		serverWS = conn
+		close(upgraded)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer ts.Close()
+
+	clientWS, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientWS.Close()
+	<-upgraded
+	_ = clientWS.SetReadDeadline(time.Now().Add(time.Second))
+
+	channelID := uuid.New()
+	target := NewWSConn(serverWS, "return-worker-test", zerolog.Nop())
+	source := &WSConn{}
+	srv.connCache.mu.Lock()
+	srv.connCache.channelIDToConnector[channelID] = target
+	srv.connCache.channelIDToClient[channelID] = source
+	srv.connCache.mu.Unlock()
+
+	for _, sequence := range []uint64{1, 2} {
+		srv.bufferConnectorReturn(channelID, DataMessage{ChannelID: channelID, Sequence: sequence}, nil)
+		_, payload, err := clientWS.ReadMessage()
+		if err != nil {
+			t.Fatalf("read sequence %d: %v", sequence, err)
+		}
+		msg, err := ParseMessage(payload)
+		if err != nil {
+			t.Fatalf("parse sequence %d: %v", sequence, err)
+		}
+		data, ok := msg.(DataMessage)
+		if !ok || data.Sequence != sequence {
+			t.Fatalf("message = %#v, want DataMessage sequence %d", msg, sequence)
+		}
+	}
+
+	srv.disconnectChannel(channelID, source, DisconnectMessage{ChannelID: channelID})
+	_, payload, err := clientWS.ReadMessage()
+	if err != nil {
+		t.Fatalf("read terminal disconnect: %v", err)
+	}
+	msg, err := ParseMessage(payload)
+	if err != nil {
+		t.Fatalf("parse terminal disconnect: %v", err)
+	}
+	if disconnect, ok := msg.(DisconnectMessage); !ok || disconnect.ChannelID != channelID {
+		t.Fatalf("terminal message = %#v, want channel disconnect", msg)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		srv.connCache.mu.RLock()
+		_, exists := srv.connCache.returnQueues[channelID]
+		srv.connCache.mu.RUnlock()
+		if !exists {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("terminal disconnect did not clean up the return queue")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
-func isSubsequenceOf(got, seq []string) bool {
-	i := 0
-	for _, s := range got {
-		for i < len(seq) && seq[i] != s {
-			i++
-		}
-		if i >= len(seq) {
-			return false
-		}
-		i++
-	}
-	return true
-}
-
-// TestOrphanFlush verifies buffered orphan data drains into the channel
-// queue in order once the channel binds, and the orphan entry is removed.
+// TestOrphanFlush verifies buffered and subsequent messages share one ordered
+// queue after the channel binds.
 func TestOrphanFlush(t *testing.T) {
 	r := NewRelay(zerolog.Nop(), NewDefaultRelayOption())
+	defer r.Close()
 	id := uuid.New()
 	r.bufferOrphanData(DataMessage{ChannelID: id, Data: []byte("a")})
 	r.bufferOrphanData(DataMessage{ChannelID: id, Data: []byte("b")})
 
 	msgChan := make(chan BaseMessage, 10)
+	r.messageQueues.Store(id, msgChan)
 	r.flushOrphanData(id, msgChan)
 
-	if len(msgChan) != 2 {
-		t.Fatalf("expected 2 buffered messages, got %d", len(msgChan))
-	}
 	var got []string
 	for i := 0; i < 2; i++ {
-		dm := (<-msgChan).(DataMessage)
-		got = append(got, string(dm.Data))
+		select {
+		case msg := <-msgChan:
+			dm := msg.(DataMessage)
+			got = append(got, string(dm.Data))
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for buffered orphan data")
+		}
 	}
 	if got[0] != "a" || got[1] != "b" {
 		t.Fatalf("expected order [a b], got %v", got)
 	}
 
+	r.bufferOrphanData(DataMessage{ChannelID: id, Data: []byte("c")})
+	select {
+	case msg := <-msgChan:
+		if got := string(msg.(DataMessage).Data); got != "c" {
+			t.Fatalf("subsequent message = %q, want c", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subsequent data was not forwarded through the bound orphan queue")
+	}
+
 	r.orphanMu.Lock()
 	_, ok := r.orphanData[id]
 	r.orphanMu.Unlock()
-	if ok {
-		t.Fatalf("orphan entry not removed after flush")
+	if !ok {
+		t.Fatal("bound orphan queue was removed before channel cleanup")
 	}
 }
 

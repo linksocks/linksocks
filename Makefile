@@ -40,17 +40,18 @@ help:
 
 # Go targets
 build:
-	GOFLAGS="${GOFLAGS} -buildvcs=false" go build -o bin/linksocks cmd/linksocks/main.go
+	GOWORK=off GOFLAGS="${GOFLAGS} -buildvcs=false" go build -o bin/linksocks cmd/linksocks/main.go
 
 test:
-	go test -v -race -coverprofile="coverage.txt" -covermode=atomic -coverpkg="./linksocks" "./linksocks" "./tests"
+	GOWORK=off go test -v -race -coverprofile="coverage.txt" -covermode=atomic -coverpkg="./linksocks" "./linksocks" "./tests"
+
 
 clean:
 	rm -rf bin
 
 python-cffi-build:
 	@mkdir -p $(PYTHON_CFFI_DIR)
-	CGO_ENABLED=1 GOFLAGS="${GOFLAGS} -buildvcs=false" go build -buildmode=c-shared -o $(PYTHON_CFFI_LIB) $(PYTHON_CFFI_GO_PKG)
+	GOWORK=off CGO_ENABLED=1 GOFLAGS="${GOFLAGS} -buildvcs=false" go build -buildmode=c-shared -o $(PYTHON_CFFI_LIB) $(PYTHON_CFFI_GO_PKG)
 	@rm -f $(PYTHON_OUTPUT_DIR)/linksockslib/_linksockslib*.so \
 		$(PYTHON_OUTPUT_DIR)/linksockslib/_linksockslib*.dylib \
 		$(PYTHON_OUTPUT_DIR)/linksockslib/_linksockslib*.dll \
@@ -113,11 +114,11 @@ python-gopy-test-lib:
 
 python-gopy-test-wrapper:
 	@echo "Running Python wrapper tests (gopy backend)..."
-	cd $(PYTHON_GOPY_OUTPUT_DIR) && $(PYBIN) -m pytest tests/test_wrapper.py -v --tb=short -n auto
+	cd $(PYTHON_GOPY_OUTPUT_DIR) && $(PYBIN) -m pytest tests/test_sdk_wrapper.py tests/test_web_callbacks.py -v --tb=short -n auto
 
 python-gopy-test-crash:
 	@echo "Running Python wrapper crash tests (gopy backend)..."
-	cd $(PYTHON_GOPY_OUTPUT_DIR) && $(PYBIN) -m pytest tests/test_crash.py -v --tb=short -n auto
+	cd $(PYTHON_GOPY_OUTPUT_DIR) && $(PYBIN) -m pytest tests/test_native_lifecycle.py tests/test_native_web_bindings.py -v --tb=short -n auto
 
 python-gopy-test:
 	@echo "Running Python tests (gopy backend; requires linksockslib)..."

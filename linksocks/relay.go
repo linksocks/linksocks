@@ -22,7 +22,7 @@ import (
 const (
 	// DefaultBufferSize is the size of reusable buffers
 	// Larger buffers improve throughput but consume more memory
-	DefaultBufferSize       = 1024 * 1024 // 1MB buffer size
+	DefaultBufferSize       = MaxChannelDataSize
 	DefaultChannelTimeout   = 12 * time.Hour
 	DefaultConnectTimeout   = 10 * time.Second
 	DefaultMinBatchWaitTime = 20 * time.Millisecond
@@ -41,7 +41,8 @@ const (
 	// cleanupQueueSize is the capacity of the delayed cleanup queue; a
 	// saturated queue applies backpressure instead of spawning extra
 	// goroutines.
-	cleanupQueueSize = 1000
+	cleanupQueueSize        = 1000
+	channelMessageQueueSize = 4
 )
 
 // ProxyType represents the type of upstream proxy
@@ -352,7 +353,7 @@ func (r *Relay) checkRule(ac *AccessControl, host string, port int) error {
 
 // orphanDataQueueSize bounds the per-channel buffer for data that arrives
 // before the channel is bound.
-const orphanDataQueueSize = 1000
+const orphanDataQueueSize = channelMessageQueueSize
 
 // channelCleanupDelay is the default time a channel teardown waits before it
 // cancels the local TCP/UDP forward after the channel is disconnected.
@@ -362,13 +363,18 @@ const channelCleanupDelay = 5 * time.Second
 // before it is dropped.
 const orphanDataTTL = 30 * time.Second
 
-// orphanData is data that arrived for a channel that is not bound yet.
-// Binding is asynchronous, so data may legitimately arrive first; once the
-// channel's message queue exists the buffer is drained in order. Data for a
-// channel that never binds expires after the relay's OrphanDataTTL.
+// orphanData retains channel messages until their consumer is ready.
 type orphanData struct {
-	queue chan BaseMessage
-	timer *time.Timer
+	queue           chan BaseMessage
+	done            chan struct{}
+	space           chan struct{}
+	wake            chan struct{}
+	timer           *time.Timer
+	sendMu          sync.Mutex
+	closed          bool
+	consumerStarted bool
+	workerStarted   bool
+	closeOnce       sync.Once
 }
 
 // Relay handles stream transport between SOCKS5 and WebSocket
@@ -395,11 +401,10 @@ type Relay struct {
 	// relays and legacy clients leave it nil and speak plaintext V1.
 	secure *secureHub
 
-	// orphanMu guards orphanData; buffered sends hold it, and expiry closes
-	// queues under it, so a queue is never closed under a send.
+	// orphanMu guards the per-channel orphan buffer registry. Individual
+	// queues coordinate senders and drainers without holding this global lock.
 	orphanMu   sync.Mutex
 	orphanData map[uuid.UUID]*orphanData
-
 	// Runtime overrides are published as one immutable snapshot. Nil rules
 	// fall back to the corresponding option values.
 	accessConfig atomic.Pointer[accessControlSnapshot]
@@ -429,6 +434,11 @@ func (r *Relay) writeWithTransportGrace(ctx context.Context, ch *logicalChannel,
 		if err == nil {
 			ch.resume()
 			return nil
+		}
+		if errors.Is(err, errChannelPendingBackpressure) {
+			r.log.Warn().Str("channel_id", ch.id.String()).Msg("Channel pending replay buffer remained full")
+			r.terminateChannelBackpressure(ch.id, err.Error())
+			return err
 		}
 		if !isTransportDown(err) || r.option.TransportGrace <= 0 {
 			return err
@@ -498,7 +508,7 @@ func (r *Relay) registerLogicalChannelLocked(channelID uuid.UUID, protocol strin
 		return channel
 	default:
 	}
-	r.messageQueues.LoadOrStore(channelID, make(chan BaseMessage, 1000))
+	r.messageQueues.LoadOrStore(channelID, make(chan BaseMessage, channelMessageQueueSize))
 	r.logicalChannels.Store(channelID, channel)
 	return channel
 }
@@ -535,35 +545,48 @@ func (r *Relay) deliverChannelControlUntil(channelID uuid.UUID, msg BaseMessage,
 	}
 }
 
-// bufferOrphanData retains data for a channel that is not bound yet. There
-// are no preconditions: data for any unbound channel is held until its
-// ConnectMessage binds the channel (then drained in order via
-// flushOrphanData) or until the relay's OrphanDataTTL expires.
+// bufferOrphanData retains data for a channel that is not bound yet. Once
+// the channel queue is created, a single consumer forwards all buffered and
+// subsequent messages in FIFO order.
 func (r *Relay) bufferOrphanData(m DataMessage) {
+	r.bufferOrphanDataWithTimeout(m, channelQueueBackpressureTimeout)
+}
+
+func (r *Relay) bufferOrphanDataWithTimeout(m DataMessage, timeout time.Duration) {
 	ttl := r.option.OrphanDataTTL
 	if ttl <= 0 {
 		ttl = orphanDataTTL
 	}
+
 	r.orphanMu.Lock()
 	od, ok := r.orphanData[m.ChannelID]
 	if !ok {
-		od = &orphanData{queue: make(chan BaseMessage, orphanDataQueueSize)}
+		if queue, exists := r.messageQueues.Load(m.ChannelID); exists {
+			r.orphanMu.Unlock()
+			err := enqueueChannelMessageWithTimeout(queue.(chan BaseMessage), m, timeout, nil, r.done)
+			if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+				r.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Channel receive queue remained full")
+				r.terminateChannelBackpressure(m.ChannelID, err.Error())
+			}
+			return
+		}
+		od = newOrphanData()
 		r.orphanData[m.ChannelID] = od
-		od.timer = time.AfterFunc(ttl, func() { r.expireOrphanData(m.ChannelID) })
+		od.timer = time.AfterFunc(ttl, func() { r.expireOrphanData(m.ChannelID, od) })
 	}
-	select {
-	case od.queue <- m:
-		r.orphanMu.Unlock()
+	r.orphanMu.Unlock()
+
+	err := od.enqueueWithTimeout(m, r.done, timeout)
+	if err == nil {
 		r.log.Trace().Str("channel_id", m.ChannelID.String()).Msg("Buffered data for unbound channel")
-	default:
-		r.orphanMu.Unlock()
-		r.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Orphan data queue full, dropping message")
+		return
+	}
+	if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+		r.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Orphan data queue remained full")
+		r.terminateChannelBackpressure(m.ChannelID, err.Error())
 	}
 }
 
-// flushOrphanData moves buffered data into the channel's message queue in
-// order. Called once when the channel binds; takes the buffer under the lock
-// so expiry can never close it mid-drain.
 func (r *Relay) flushOrphanData(channelID uuid.UUID, msgChan chan BaseMessage) {
 	r.orphanMu.Lock()
 	od, ok := r.orphanData[channelID]
@@ -573,37 +596,63 @@ func (r *Relay) flushOrphanData(channelID uuid.UUID, msgChan chan BaseMessage) {
 	}
 	if od.timer != nil {
 		od.timer.Stop()
+		od.timer = nil
 	}
-	delete(r.orphanData, channelID)
+	od.sendMu.Lock()
+	if od.closed || od.consumerStarted {
+		od.sendMu.Unlock()
+		r.orphanMu.Unlock()
+		return
+	}
+	od.consumerStarted = true
+	od.sendMu.Unlock()
 	r.orphanMu.Unlock()
+
+	go r.forwardOrphanData(channelID, od, msgChan)
+}
+
+func (r *Relay) forwardOrphanData(channelID uuid.UUID, od *orphanData, msgChan chan BaseMessage) {
 	for {
 		select {
-		case dm := <-od.queue:
-			select {
-			case msgChan <- dm:
-			default:
-				r.log.Warn().Str("channel_id", channelID.String()).Msg("Message queue full, dropping buffered data")
-				return
+		case <-od.done:
+			return
+		case msg := <-od.queue:
+			od.notifySpace()
+			err := enqueueChannelMessage(msgChan, msg, od.done, r.done)
+			if err == nil {
+				continue
 			}
-		default:
+			if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+				r.log.Warn().Str("channel_id", channelID.String()).Msg("Channel receive queue remained full while forwarding buffered data")
+				r.terminateChannelBackpressure(channelID, err.Error())
+			}
 			return
 		}
 	}
 }
 
-// expireOrphanData drops buffered data whose channel never became bound
-// within the relay's OrphanDataTTL.
-func (r *Relay) expireOrphanData(channelID uuid.UUID) {
+func (r *Relay) expireOrphanData(channelID uuid.UUID, expected *orphanData) {
 	r.orphanMu.Lock()
 	od, ok := r.orphanData[channelID]
-	if !ok {
+	if !ok || od != expected {
+		r.orphanMu.Unlock()
+		return
+	}
+	od.sendMu.Lock()
+	if od.consumerStarted {
+		od.timer = nil
+		od.sendMu.Unlock()
 		r.orphanMu.Unlock()
 		return
 	}
 	delete(r.orphanData, channelID)
-	close(od.queue)
+	od.sendMu.Unlock()
+	od.close()
 	r.orphanMu.Unlock()
-	r.log.Warn().Str("channel_id", channelID.String()).Msg("Dropped buffered data for channel that never connected")
+
+	r.log.Warn().Str("channel_id", channelID.String()).Msg("Buffered data expired before channel binding")
+	r.terminateChannelBackpressure(channelID, "channel binding timed out before buffered data was delivered")
+
 }
 
 func (r *Relay) logicalChannelPath(channelID uuid.UUID) string {
@@ -618,9 +667,14 @@ func (r *Relay) logicalChannelPath(channelID uuid.UUID) string {
 func NewRelay(logger zerolog.Logger, option *RelayOption) *Relay {
 	if option == nil {
 		option = NewDefaultRelayOption()
-	} else if option.BufferSize <= 0 {
+	} else {
 		optionCopy := *option
-		optionCopy.BufferSize = DefaultBufferSize
+		if optionCopy.BufferSize <= 0 {
+			optionCopy.BufferSize = DefaultBufferSize
+		}
+		if optionCopy.BufferSize > MaxChannelDataSize {
+			optionCopy.BufferSize = MaxChannelDataSize
+		}
 		option = &optionCopy
 	}
 	r := &Relay{
@@ -1189,8 +1243,9 @@ func (r *Relay) HandleUDPConnection(ctx context.Context, ws MessageWriter, reque
 
 // HandleSocksRequest handles incoming SOCKS5 client request
 func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksConn net.Conn, socksUsername string, socksPassword string) error {
+	beginProxyHandshake(ctx, socksConn)
+	defer releaseProxyHandshake(ctx)
 	buffer := make([]byte, 1024)
-
 	// Helper to send SOCKS5 failure response and close connection
 	sendFailureAndClose := func(replyCode byte) {
 		resp := []byte{0x05, replyCode, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
@@ -1372,6 +1427,7 @@ func (r *Relay) HandleSocksRequest(ctx context.Context, ws MessageWriter, socksC
 		sendFailureAndClose(0x08)
 		return fmt.Errorf("unsupported address type: %d", atyp)
 	}
+	completeProxyHandshake(ctx, socksConn)
 	// Handle different commands
 	switch cmd {
 	case 0x01: // CONNECT
@@ -1618,7 +1674,7 @@ func (r *Relay) HandleRemoteTCPForward(ctx context.Context, ws MessageWriter, re
 	if queue, exists := r.messageQueues.Load(channelID); exists {
 		msgChan = queue.(chan BaseMessage)
 	} else {
-		msgChan = make(chan BaseMessage, 1000)
+		msgChan = make(chan BaseMessage, channelMessageQueueSize)
 		r.messageQueues.Store(channelID, msgChan)
 	}
 	defer r.disconnectChannel(channelID)
@@ -1813,7 +1869,7 @@ func (r *Relay) HandleRemoteUDPForward(ctx context.Context, ws MessageWriter, ud
 	if queue, exists := r.messageQueues.Load(channelID); exists {
 		msgChan = queue.(chan BaseMessage)
 	} else {
-		msgChan = make(chan BaseMessage, 1000)
+		msgChan = make(chan BaseMessage, channelMessageQueueSize)
 		r.messageQueues.Store(channelID, msgChan)
 	}
 	defer r.disconnectChannel(channelID)
@@ -1935,7 +1991,7 @@ func (r *Relay) HandleSocksTCPForward(ctx context.Context, ws MessageWriter, soc
 	if queue, exists := r.messageQueues.Load(channelID); exists {
 		msgChan = queue.(chan BaseMessage)
 	} else {
-		msgChan = make(chan BaseMessage, 1000)
+		msgChan = make(chan BaseMessage, channelMessageQueueSize)
 		r.messageQueues.Store(channelID, msgChan)
 	}
 	defer r.disconnectChannel(channelID)
@@ -2088,7 +2144,7 @@ func (r *Relay) HandleSocksUDPForward(ctx context.Context, ws MessageWriter, udp
 	if queue, exists := r.messageQueues.Load(channelID); exists {
 		msgChan = queue.(chan BaseMessage)
 	} else {
-		msgChan = make(chan BaseMessage, 1000)
+		msgChan = make(chan BaseMessage, channelMessageQueueSize)
 		r.messageQueues.Store(channelID, msgChan)
 	}
 	defer r.disconnectChannel(channelID)
@@ -2296,13 +2352,10 @@ func (r *Relay) Close() {
 		r.channelLifecycleMu.Unlock()
 		r.orphanMu.Lock()
 		for channelID, orphan := range r.orphanData {
-			if orphan.timer != nil {
-				orphan.timer.Stop()
-			}
 			delete(r.orphanData, channelID)
+			orphan.close()
 		}
 		r.orphanMu.Unlock()
-
 		r.tcpChannels.Range(func(key, value interface{}) bool {
 			if cancel, ok := value.(context.CancelFunc); ok {
 				cancel()
@@ -2424,6 +2477,13 @@ func (r *Relay) cleanupChannelState(channelID uuid.UUID) {
 	r.channelLifecycleMu.Unlock()
 }
 
+func (r *Relay) terminateChannelBackpressure(channelID uuid.UUID, reason string) {
+	if channel, ok := r.logicalChannel(channelID); ok {
+		_ = channel.WriteMessage(DisconnectMessage{ChannelID: channelID, Error: reason})
+	}
+	r.cleanupChannelState(channelID)
+}
+
 func (r *Relay) cleanupChannelStateIfCurrent(channelID uuid.UUID, expected *logicalChannel, writerGen uint64) {
 	r.channelLifecycleMu.Lock()
 	defer r.channelLifecycleMu.Unlock()
@@ -2439,6 +2499,13 @@ func (r *Relay) cleanupChannelStateIfCurrent(channelID uuid.UUID, expected *logi
 }
 
 func (r *Relay) cleanupChannelStateLocked(channelID uuid.UUID) {
+	r.orphanMu.Lock()
+	if orphan, ok := r.orphanData[channelID]; ok {
+		delete(r.orphanData, channelID)
+		orphan.close()
+	}
+	r.orphanMu.Unlock()
+
 	if cancelVal, ok := r.tcpChannels.LoadAndDelete(channelID); ok {
 		if cancel, ok := cancelVal.(context.CancelFunc); ok {
 			cancel()

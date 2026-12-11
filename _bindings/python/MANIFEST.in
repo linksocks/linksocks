@@ -1,12 +1,13 @@
 # Include Go source files in linksocks_go directory
 recursive-include linksocks_go *.go
 recursive-include linksocks_go_ffi *.go
-recursive-include zone *.go
 include go.mod
 include go.sum
 
 # Include documentation
 include README.md
+include pytest.ini
+recursive-include tests *.py
 
 # Exclude unnecessary files
 global-exclude __pycache__
@@ -14,6 +15,8 @@ global-exclude *.py[co]
 global-exclude .git*
 global-exclude *.dylib
 global-exclude *.dll
+global-exclude *.so
+global-exclude *.pyd
 
 # Exclude existing bindings directory to force rebuild
 prune linksockslib

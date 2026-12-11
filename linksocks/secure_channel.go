@@ -41,7 +41,7 @@ const (
 	secureNoisePattern = "Noise_XX_25519_ChaChaPoly_SHA256"
 	// secureInboundQueue bounds buffered ciphertext frames before the client
 	// read loop applies backpressure.
-	secureInboundQueue = 512
+	secureInboundQueue = channelMessageQueueSize
 	// secureHandshakeStepTimeout bounds waiting for one handshake frame.
 	secureHandshakeStepTimeout = 30 * time.Second
 	// sealedClaimWait bounds how long a sealed frame waits for the
@@ -289,6 +289,19 @@ func (h *secureHub) closeSession(sess *secureSession, err error) {
 	h.remove(sess)
 	sess.close(err)
 }
+func (s *secureSession) terminateForQueueFailure(reason string) {
+	if s == nil {
+		return
+	}
+	err := errors.New(reason)
+	if s.hub == nil || s.hub.relay == nil {
+		s.close(err)
+		return
+	}
+	_ = s.writePlain(DisconnectMessage{ChannelID: s.channelID, Error: reason})
+	s.hub.closeSession(s, err)
+	s.hub.relay.cleanupChannelState(s.channelID)
+}
 
 // switchResumedSession releases the new session if its logical channel closed during the resume handshake.
 func (h *secureHub) switchResumedSession(channel *logicalChannel, sess *secureSession) error {
@@ -308,17 +321,16 @@ func (h *secureHub) switchResumedSessionLocked(channel *logicalChannel, sess *se
 }
 
 // deliver hands one ciphertext frame from the transport to its session.
-// Frames for unknown channels are dropped: peers never send sealed data for a
-// channel the local side has not opened or accepted.
+// Frames for unknown channels are dropped because no session owns them.
 func (h *secureHub) deliver(channelID uuid.UUID, data []byte) {
 	s, ok := h.session(channelID)
 	if !ok {
-		h.log.Debug().
-			Str("channel_id", channelID.String()).
-			Msg("Dropped sealed frame for unknown channel")
+		h.log.Debug().Str("channel_id", channelID.String()).Msg("Dropped sealed frame for unknown channel")
 		return
 	}
-	s.deliver(data)
+	if err := s.deliver(data); errors.Is(err, errChannelQueueBackpressure) {
+		s.terminateForQueueFailure(err.Error())
+	}
 }
 
 // openChannel drives the initiator side of one relay channel: it asks the
@@ -549,6 +561,12 @@ type secureSession struct {
 func (s *secureSession) Label() string {
 	return fmt.Sprintf("secure/%s", s.channelID)
 }
+func (s *secureSession) relayDone() <-chan struct{} {
+	if s == nil || s.hub == nil || s.hub.relay == nil {
+		return nil
+	}
+	return s.hub.relay.done
+}
 
 func (s *secureSession) PeerCapabilities() uint32 {
 	provider, ok := s.link.(peerCapabilitiesProvider)
@@ -620,7 +638,7 @@ func (s *secureSession) writeWithGrace(write func(link MessageWriter) error) err
 		select {
 		case <-s.done:
 			return errSecureSessionClosed
-		case <-s.hub.relay.done:
+		case <-s.relayDone():
 			return errSecureSessionClosed
 		default:
 		}
@@ -639,7 +657,7 @@ func (s *secureSession) writeWithGrace(write func(link MessageWriter) error) err
 		select {
 		case <-s.done:
 			return errSecureSessionClosed
-		case <-s.hub.relay.done:
+		case <-s.relayDone():
 			// The relay is shutting down; stop retrying and drop the session.
 			return errSecureSessionClosed
 		case <-time.After(100 * time.Millisecond):
@@ -664,37 +682,55 @@ func (s *secureSession) setLink(link MessageWriter) {
 	s.mu.Unlock()
 }
 
-// deliver buffers a ciphertext frame for the session loop. It blocks instead
-// of dropping: the nonce chain must stay contiguous, so a full buffer applies
-// backpressure to the whole link. Buffering is attempted before the session's
-// end is considered, so a frame that arrives while the peer is tearing the
-// channel down is not the one that gets lost.
-func (s *secureSession) deliver(data []byte) {
+// deliver applies bounded backpressure while preserving the sealed nonce order.
+func (s *secureSession) deliver(data []byte) error {
+	if len(data) > maxSealedChannelFrameSize {
+		return fmt.Errorf("sealed channel frame exceeds %d bytes", maxSealedChannelFrameSize)
+	}
 	s.log.Trace().Int("bytes", len(data)).Msg("Sealed frame received")
 	frame := secureInboundFrame{ciphertext: data}
+	timer := time.NewTimer(sharedDispatcherBackpressureWait)
+	defer timer.Stop()
 	select {
 	case s.inbound <- frame:
-		return
-	default:
-	}
-	select {
-	case s.inbound <- frame:
+		return nil
 	case <-s.done:
+		return context.Canceled
+	case <-s.relayDone():
+		return context.Canceled
+	case <-timer.C:
+		select {
+		case <-s.done:
+			return context.Canceled
+		case <-s.relayDone():
+			return context.Canceled
+		default:
+			return errChannelQueueBackpressure
+		}
 	}
 }
 
 func (s *secureSession) deliverControl(msg BaseMessage) bool {
 	frame := secureInboundFrame{control: msg}
-	select {
-	case s.inbound <- frame:
-		return true
-	default:
-	}
+	timer := time.NewTimer(sharedDispatcherBackpressureWait)
+	defer timer.Stop()
 	select {
 	case s.inbound <- frame:
 		return true
 	case <-s.done:
 		return false
+	case <-s.relayDone():
+		return false
+	case <-timer.C:
+		select {
+		case <-s.done:
+			return false
+		case <-s.relayDone():
+			return false
+		default:
+			s.terminateForQueueFailure(errChannelQueueBackpressure.Error())
+			return false
+		}
 	}
 }
 
@@ -977,12 +1013,8 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 			c.handleSecureConnect(s, m)
 			return
 		}
-		// Reserve the channel queue before the dial so replies cannot
-		// overtake it, then run the same network handler the plaintext path
-		// uses.
 		if _, ok := s.hub.relay.messageQueues.Load(m.ChannelID); !ok {
-			msgChan := make(chan BaseMessage, 1000)
-			s.hub.relay.messageQueues.Store(m.ChannelID, msgChan)
+			s.hub.relay.messageQueues.Store(m.ChannelID, make(chan BaseMessage, channelMessageQueueSize))
 		}
 		go func() {
 			if err := s.hub.relay.HandleNetworkConnection(withDialAccessControl(context.Background(), s.dialAccess), s, m); err != nil && !errors.Is(err, context.Canceled) {
@@ -995,23 +1027,25 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 			s.log.Warn().Msg("Dropping unexpected connect response on the dialer side")
 			return
 		}
-		s.deliverToQueue(m)
+		if err := s.deliverToQueue(m); err != nil {
+			s.handleQueueDeliveryError(err)
+		}
 
 	case DataMessage:
 		if s.initiator {
-			if channel, ok := s.hub.relay.logicalChannel(m.ChannelID); ok {
+			channel, hasChannel := s.hub.relay.logicalChannel(m.ChannelID)
+			if hasChannel {
 				channel.receiveMu.Lock()
 				defer channel.receiveMu.Unlock()
 			}
 			if !s.acceptInboundData(m) {
 				return
 			}
-			if !s.deliverToQueue(m) {
-				// Not delivered (session tearing down): roll the sequence
-				// back so a replay can deliver this frame again.
-				if ch, ok := s.hub.relay.logicalChannel(m.ChannelID); ok {
-					ch.rejectData(m.Sequence)
+			if err := s.deliverToQueue(m); err != nil {
+				if hasChannel {
+					channel.rejectData(m.Sequence)
 				}
+				s.handleQueueDeliveryError(err)
 			}
 			return
 		}
@@ -1019,33 +1053,29 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 			c.deliverDataMessageUntil(m, s.done)
 			return
 		}
-		if q, ok := s.hub.relay.messageQueues.Load(m.ChannelID); ok {
-			select {
-			case q.(chan BaseMessage) <- m:
-			case <-s.done:
-			}
-		} else {
-			s.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Dropping sealed data without a channel queue")
+		queue, ok := s.hub.relay.messageQueues.Load(m.ChannelID)
+		if !ok {
+			s.terminateForQueueFailure(errChannelQueueUnavailable.Error())
+			return
+		}
+		if err := enqueueChannelMessage(queue.(chan BaseMessage), m, s.done, s.relayDone()); err != nil {
+			s.handleQueueDeliveryError(err)
 		}
 
 	case ChannelDataAckMessage:
-		// Acknowledgements for data this side sent arrive sealed once the
-		// channel runs on a relay session (its direct transport failed and
-		// resumed). Dropping them would keep the pending buffer growing on
-		// every long-lived transfer and inflate each later replay.
 		if channel, ok := s.hub.relay.logicalChannel(m.ChannelID); ok {
 			channel.acknowledge(m.Sequence)
 		}
 
 	case ChannelAuthMessage:
-		// Authentication settles before any destination or payload is
-		// accepted; the message itself is never delivered anywhere.
 		s.handleChannelAuth(m)
 
 	case DisconnectMessage:
 		if m.CloseWrite {
 			if s.initiator {
-				s.deliverToQueue(m)
+				if err := s.deliverToQueue(m); err != nil {
+					s.handleQueueDeliveryError(err)
+				}
 				return
 			}
 			if !s.hub.relay.deliverChannelControlUntil(m.ChannelID, m, s.done) {
@@ -1053,23 +1083,31 @@ func (s *secureSession) dispatch(msg BaseMessage) {
 				case <-s.done:
 					return
 				default:
-					s.hub.relay.disconnectChannel(m.ChannelID)
+					s.terminateForQueueFailure("failed to deliver TCP half-close")
 				}
 			}
 			return
 		}
-		// Normal teardown Disconnects travel plaintext; a sealed one is only
-		// a safety net.
 		if s.initiator {
-			s.deliverToQueue(m)
+			if err := s.deliverToQueue(m); err != nil {
+				s.handleQueueDeliveryError(err)
+			}
 			return
 		}
 		if c != nil {
 			c.handlePeerDisconnect(m)
+		} else {
+			s.hub.relay.cleanupChannelState(m.ChannelID)
 		}
 
 	default:
 		s.log.Warn().Str("type", msg.GetType()).Msg("Dropping unexpected sealed message")
+	}
+}
+
+func (s *secureSession) handleQueueDeliveryError(err error) {
+	if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+		s.terminateForQueueFailure(err.Error())
 	}
 }
 
@@ -1149,37 +1187,17 @@ func (s *secureSession) handleChannelAuth(m ChannelAuthMessage) {
 	s.log.Info().Msg("Channel authenticated by connector secret")
 }
 
-// deliverToQueue hands a decrypted message to the local pump before
-// considering the session's end: a teardown disconnect closes the session
-// while the peer's last data frame may still be in flight, and dropping it
-// would truncate the response the pump is about to write. It reports whether
-// the message made it into the queue.
-func (s *secureSession) deliverToQueue(msg BaseMessage) bool {
-	if s.queue == nil {
-		return false
-	}
-	select {
-	case s.queue <- msg:
-		return true
-	default:
-	}
-	select {
-	case s.queue <- msg:
-		return true
-	case <-s.done:
-		return false
-	}
+// deliverToQueue hands a decrypted message to the local pump with bounded backpressure.
+func (s *secureSession) deliverToQueue(msg BaseMessage) error {
+	return enqueueChannelMessage(s.queue, msg, s.done, s.relayDone())
 }
 
 // acceptInboundData applies the channel's sequence bookkeeping to data that
-// arrived through this session on the entry side. Duplicates are dropped and
-// re-acknowledged; a gap is dropped with a warning because pending data is
-// always replayed in order, so a gap means the stream cannot be trusted.
+// arrived through this session on the entry side. Duplicates are re-acknowledged;
+// a sequence gap terminates the stream because later bytes cannot be trusted.
 func (s *secureSession) acceptInboundData(m DataMessage) bool {
 	channel, ok := s.hub.relay.logicalChannel(m.ChannelID)
 	if !ok {
-		// The channel binding may still be in flight; deliver it like the
-		// direct path does and let the pump decide.
 		return true
 	}
 	if channel.acceptData(m) {
@@ -1192,7 +1210,8 @@ func (s *secureSession) acceptInboundData(m DataMessage) bool {
 	s.log.Warn().
 		Str("channel_id", m.ChannelID.String()).
 		Uint64("sequence", m.Sequence).
-		Msg("Dropping sealed data that arrived out of order")
+		Msg("Received sealed data out of order; closing channel")
+	s.terminateForQueueFailure("received out-of-order sealed data")
 	return false
 }
 
@@ -1254,7 +1273,7 @@ func (r *Relay) openProxyChannel(ws MessageWriter) (uuid.UUID, chan BaseMessage,
 	if link, ok := ws.(*WSConn); ok && link.serverPrincipal != nil {
 		r.serverChannelOwners.Store(channelID, link.serverPrincipal)
 	}
-	queue := make(chan BaseMessage, 1000)
+	queue := make(chan BaseMessage, channelMessageQueueSize)
 	r.messageQueues.Store(channelID, queue)
 	r.flushOrphanData(channelID, queue)
 
@@ -1369,7 +1388,7 @@ func (h *secureHub) warmOne() bool {
 	}
 
 	channelID := uuid.New()
-	queue := make(chan BaseMessage, 1000)
+	queue := make(chan BaseMessage, channelMessageQueueSize)
 	h.relay.messageQueues.Store(channelID, queue)
 	h.relay.flushOrphanData(channelID, queue)
 

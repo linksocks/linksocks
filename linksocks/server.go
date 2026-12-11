@@ -68,8 +68,9 @@ type LinkSocksServer struct {
 	connCache *connectorCache
 
 	// Active SOCKS servers
-	socksTasks map[int]*socksTask
-
+	socksTasks                map[int]*socksTask
+	proxyHandshakeLimiter     *proxyHandshakeLimiter
+	proxyHandshakeLimiterOnce sync.Once
 	// Socket reuse management
 	waitingSockets map[int]*waitingSocket // Sockets waiting for reuse
 	waitingMu      sync.RWMutex           // Mutex for waiting sockets management
@@ -451,6 +452,7 @@ func NewLinkSocksServer(opt *ServerOption) *LinkSocksServer {
 		tokenOptions:           make(map[string]*ReverseTokenOptions),
 		forwardTokenAC:         make(map[string]*AccessControl),
 		socksTasks:             make(map[int]*socksTask),
+		proxyHandshakeLimiter:  newProxyHandshakeLimiter(maxConcurrentProxyHandshakes),
 		socksWaitClient:        opt.SocksWaitClient,
 		connectorWait:          opt.ConnectorWait,
 		transportGrace:         opt.TransportGrace,
@@ -616,34 +618,66 @@ func (s *LinkSocksServer) forwardChannelControl(channelID uuid.UUID, source *WSC
 	s.connCache.mu.RLock()
 	connector := s.connCache.channelIDToConnector[channelID]
 	client := s.connCache.channelIDToClient[channelID]
+	isReturnPath := source != nil && (source == client ||
+		(source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleReverse))
+	isConnectorPath := source != nil && (source == connector ||
+		(source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleConnector))
 	var target *WSConn
 	if source == connector {
 		target = client
 	} else if source == client {
 		target = connector
-	} else if source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleReverse {
+	} else if source != nil && source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleReverse {
 		target = connector
-	} else if source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleConnector {
+	} else if source != nil && source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleConnector {
 		target = client
 	}
 	s.connCache.mu.RUnlock()
+
+	if isReturnPath {
+		s.bufferConnectorReturn(channelID, msg, source)
+		return
+	}
+	if isConnectorPath {
+		s.routeConnectorPayload(channelID, msg, source)
+		return
+	}
 	if target == nil || target == source {
 		return
 	}
 	if err := target.WriteMessage(msg); err != nil {
 		s.log.Debug().Err(err).Str("channel_id", channelID.String()).Msg("Failed to forward channel control message")
 		if disconnect, ok := msg.(DisconnectMessage); ok && disconnect.CloseWrite {
-			if source == connector || (source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleConnector) {
-				s.bufferOrphanPayload(channelID, msg)
-			} else {
-				s.bufferConnectorReturn(channelID, msg)
-			}
+			s.bufferOrphanPayload(channelID, msg, source)
 		}
 	}
 }
-
 func (s *LinkSocksServer) closeChannelForUnsupportedHalfClose(channelID uuid.UUID, source, target *WSConn) {
 	fullDisconnect := DisconnectMessage{ChannelID: channelID, Error: "peer does not support TCP half-close"}
+	isReturnPath := false
+	isConnectorPath := false
+	if source != nil {
+		s.connCache.mu.RLock()
+		client := s.connCache.channelIDToClient[channelID]
+		connector := s.connCache.channelIDToConnector[channelID]
+		isReturnPath = source == client ||
+			(source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleReverse)
+		isConnectorPath = source == connector ||
+			(source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleConnector)
+		s.connCache.mu.RUnlock()
+	}
+	if isReturnPath {
+		s.relay.logMessage(fullDisconnect, "send", source.Label())
+		_ = source.WriteMessage(fullDisconnect)
+		s.bufferConnectorReturn(channelID, fullDisconnect, source)
+		return
+	}
+	if isConnectorPath {
+		s.relay.logMessage(fullDisconnect, "send", source.Label())
+		_ = source.WriteMessage(fullDisconnect)
+		s.routeConnectorPayload(channelID, fullDisconnect, source)
+		return
+	}
 	if target != nil {
 		s.relay.logMessage(fullDisconnect, "send", target.Label())
 		_ = target.WriteMessage(fullDisconnect)
@@ -662,7 +696,7 @@ func (s *LinkSocksServer) handleHalfCloseFromClient(channelID uuid.UUID, source 
 	s.connCache.mu.RUnlock()
 	if target == nil {
 		if source.serverPrincipal != nil && source.serverPrincipal.role == directClientRoleReverse {
-			s.bufferConnectorReturn(channelID, msg)
+			s.bufferConnectorReturn(channelID, msg, source)
 			return
 		}
 		s.closeChannelForUnsupportedHalfClose(channelID, source, nil)
@@ -678,7 +712,7 @@ func (s *LinkSocksServer) handleHalfCloseFromClient(channelID uuid.UUID, source 
 func (s *LinkSocksServer) handleHalfCloseFromConnector(channelID uuid.UUID, source *WSConn, msg DisconnectMessage) {
 	target := s.boundProviderFor(channelID)
 	if target == nil {
-		s.bufferOrphanPayload(channelID, msg)
+		s.bufferOrphanPayload(channelID, msg, source)
 		return
 	}
 	if target.PeerCapabilities()&CapabilityTCPHalfClose == 0 {
@@ -1934,39 +1968,13 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 			s.forwardChannelControl(m.ChannelID, ws, m)
 
 		case DataMessage:
-			// Use non-blocking send for data messages
 			if queue, ok := s.relay.messageQueues.Load(m.ChannelID); ok {
-				select {
-				case queue.(chan BaseMessage) <- m:
-					s.log.Trace().Str("channel_id", m.ChannelID.String()).Msg("Message forwarded to channel")
-				default:
-					s.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Message queue full, dropping message")
-				}
+				s.enqueueLocalChannelMessage(m.ChannelID, queue.(chan BaseMessage), m, ws)
 				return
 			}
-
-			// Forward to connector if exists
-			s.connCache.mu.RLock()
-			targetWS, exists := s.connCache.channelIDToConnector[m.ChannelID]
-			s.connCache.mu.RUnlock()
-
-			if exists {
-				s.relay.logMessage(m, "send", ws.Label())
-				if err := targetWS.WriteMessage(m); err != nil {
-					s.log.Debug().Err(err).Msg("Failed to forward data message to connector client")
-					// The connector link is down but may come back within
-					// the transport grace window; retain the return-path
-					// data so it is replayed on the reconnected link
-					// instead of being silently dropped.
-					s.bufferConnectorReturn(m.ChannelID, m)
-				}
-			} else {
-				s.bufferConnectorReturn(m.ChannelID, m)
-			}
+			s.bufferConnectorReturn(m.ChannelID, m, ws)
 
 		case SealedMessage:
-			// A server-side proxy entry owns the session for its channels;
-			// route the ciphertext into the hub instead of to a connector.
 			if s.relay.secure != nil && s.relay.secure.has(m.ChannelID) {
 				s.relay.secure.deliver(m.ChannelID, m.Data)
 				return
@@ -1977,37 +1985,19 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 				isForwardSender = meta.Role == directClientRoleForward
 			}
 			s.mu.RUnlock()
-			// Protocol V2 payload from a provider: opaque ciphertext routed
-			// to the connector by channel ID.
+
 			s.connCache.mu.RLock()
-			targetWS, exists := s.connCache.channelIDToConnector[m.ChannelID]
+			_, exists := s.connCache.channelIDToConnector[m.ChannelID]
 			s.connCache.mu.RUnlock()
 
-			if !exists && isForwardSender {
-				// A client with several links can open the channel on one
-				// link and send the first handshake frame on another; the
-				// frame can be dispatched before the ChannelOpen that creates
-				// the relay-dialer session. Give the session a bounded moment
-				// to appear before treating the payload as connector traffic.
-				if s.relay.secure != nil && s.relay.secure.awaitChannel(m.ChannelID, sealedClaimWait) {
-					s.relay.secure.deliver(m.ChannelID, m.Data)
-					return
-				}
+			if !exists && isForwardSender && s.relay.secure != nil &&
+				s.relay.secure.awaitChannel(m.ChannelID, sealedClaimWait) {
+				s.relay.secure.deliver(m.ChannelID, m.Data)
+				return
 			}
+			s.bufferConnectorReturn(m.ChannelID, m, ws)
 
-			if exists {
-				s.relay.logMessage(m, "send", ws.Label())
-				if err := targetWS.WriteMessage(m); err != nil {
-					s.log.Debug().Err(err).Msg("Failed to forward sealed message to connector client")
-					s.bufferConnectorReturn(m.ChannelID, m)
-				}
-			} else {
-				s.bufferConnectorReturn(m.ChannelID, m)
-			}
-
-		case ChannelOpenMessage:
-			// A forward client opens an encrypted channel; the relay itself
-			// is the dialer and runs the responder side of the handshake.
+		case ChannelOpenMessage: // is the dialer and runs the responder side of the handshake.
 			// Token-bound destination rules stay enforceable here: the relay
 			// decrypts the sealed connect before dialing.
 			s.mu.RLock()
@@ -2037,7 +2027,7 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 				// On resume the existing queue is reused so the channel's
 				// forwarding loop keeps draining the same buffer.
 				if !m.Resume {
-					s.relay.messageQueues.LoadOrStore(m.ChannelID, make(chan BaseMessage, 1000))
+					s.relay.messageQueues.LoadOrStore(m.ChannelID, make(chan BaseMessage, channelMessageQueueSize))
 				}
 			}
 
@@ -2071,64 +2061,34 @@ func (s *LinkSocksServer) messageDispatcher(ctx context.Context, ws *WSConn, cli
 			}(m)
 
 		case ConnectResponseMessage:
-			go func(m ConnectResponseMessage) {
-				if queue, ok := s.relay.messageQueues.Load(m.ChannelID); ok {
-					if s.relay.option.FastOpen {
-						if m.Success {
-							s.relay.SetConnectionSuccess(m.ChannelID)
-						} else {
-							s.disconnectChannel(m.ChannelID, ws, m)
-						}
-						return
-					}
-
-					select {
-					case queue.(chan BaseMessage) <- m:
-						s.log.Trace().Str("channel_id", m.ChannelID.String()).Msg("Delivered connect response to queue")
-					case <-time.After(2 * time.Second):
-						s.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Timeout delivering connect response")
-					}
-				} else {
-					// Forward to connector
-					s.connCache.mu.RLock()
-					connectorWS, exists := s.connCache.channelIDToConnector[m.ChannelID]
-					s.connCache.mu.RUnlock()
-					if exists {
-						s.relay.logMessage(m, "send", ws.Label())
-						if err := connectorWS.WriteMessage(m); err != nil {
-							s.log.Debug().Err(err).Msg("Failed to forward connect response")
-							// The connector link may be down; replay the
-							// response on the reconnected link so a
-							// connect started right before the drop is not
-							// left hanging on the caller's socket.
-							s.bufferConnectorReturn(m.ChannelID, m)
-						}
-						s.log.Trace().Str("channel_id", m.ChannelID.String()).Msg("Forwarded connect response to connector")
+			if queue, ok := s.relay.messageQueues.Load(m.ChannelID); ok {
+				if s.relay.option.FastOpen {
+					if m.Success {
+						s.relay.SetConnectionSuccess(m.ChannelID)
 					} else {
-						s.log.Debug().Str("channel_id", m.ChannelID.String()).Msg("No queue and no connector for connect response")
+						s.disconnectChannel(m.ChannelID, ws, m)
 					}
+					return
 				}
-			}(m)
+				s.enqueueLocalChannelMessage(m.ChannelID, queue.(chan BaseMessage), m, ws)
+				return
+			}
+			s.bufferConnectorReturn(m.ChannelID, m, ws)
 
 		case DisconnectMessage:
 			if m.CloseWrite {
-				if s.relay.secure != nil && s.relay.secure.deliverControl(m.ChannelID, m) {
+				if s.relay.secure != nil && s.relay.secure.has(m.ChannelID) {
+					_ = s.relay.secure.deliverControl(m.ChannelID, m)
 					return
 				}
-				if _, hasLocalQueue := s.relay.messageQueues.Load(m.ChannelID); hasLocalQueue {
-					if !s.relay.deliverChannelControlUntil(m.ChannelID, m, ctx.Done()) {
-						if ctx.Err() != nil {
-							return
-						}
-						s.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver TCP half-close to local channel")
-						s.relay.disconnectChannel(m.ChannelID)
-					}
+				if queue, hasLocalQueue := s.relay.messageQueues.Load(m.ChannelID); hasLocalQueue {
+					s.enqueueLocalChannelMessage(m.ChannelID, queue.(chan BaseMessage), m, ws)
 					return
 				}
 				s.handleHalfCloseFromClient(m.ChannelID, ws, m)
 				return
 			}
-			go s.disconnectChannel(m.ChannelID, ws, m)
+			s.disconnectChannel(m.ChannelID, ws, m)
 
 		case ConnectorMessage:
 			go s.handleConnectorMessage(m, ws, clientID)
@@ -2218,28 +2178,36 @@ func (s *LinkSocksServer) connectorMessageDispatcher(ctx context.Context, ws *WS
 				s.handleHalfCloseFromConnector(m.ChannelID, ws, m)
 				return
 			}
-			go func(m DisconnectMessage) {
-				s.forwardChannelControl(m.ChannelID, ws, m)
-				s.cleanupConnectorChannel(m.ChannelID)
-			}(m)
+			s.routeConnectorPayload(m.ChannelID, m, ws)
 		}
 	})
 }
 
-// disconnectChannel handles forwarding disconnect message and cleanup of channel resources
+// disconnectChannel forwards terminal disconnects in the same order as
+// return-path data, then cleans up after the connector confirms the write.
 func (s *LinkSocksServer) disconnectChannel(channelID uuid.UUID, ws *WSConn, msg BaseMessage) {
-	// Forward disconnect message to connector if exists
+	if _, hasLocalQueue := s.relay.messageQueues.Load(channelID); !hasLocalQueue && ws != nil {
+		s.connCache.mu.RLock()
+		client := s.connCache.channelIDToClient[channelID]
+		isReturnPath := ws == client ||
+			(ws.serverPrincipal != nil && ws.serverPrincipal.role == directClientRoleReverse)
+		s.connCache.mu.RUnlock()
+		if isReturnPath {
+			s.bufferConnectorReturn(channelID, msg, ws)
+			return
+		}
+	}
+
 	s.connCache.mu.RLock()
-	targetWS, exists := s.connCache.channelIDToConnector[channelID]
+	targetWS := s.connCache.channelIDToConnector[channelID]
 	s.connCache.mu.RUnlock()
-	if exists {
+	if targetWS != nil {
 		s.relay.logMessage(msg, "send", ws.Label())
 		if err := targetWS.WriteMessage(msg); err != nil {
 			s.log.Debug().Err(err).Msg("Failed to forward disconnect message")
 		}
 	}
 	s.cleanupConnectorChannel(channelID)
-
 	s.relay.disconnectChannel(channelID)
 }
 
@@ -2635,6 +2603,7 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 			s.connCache.mu.Unlock()
 			return
 		}
+		returnBuffer := s.connCache.returnQueues[m]
 		if s.connCache.pumpActive[m] {
 			if initialResume {
 				s.connCache.channelIDToConnector[m] = ws
@@ -2643,14 +2612,15 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 				s.connCache.channelIDToConnectorToken[m] = connectorToken
 			}
 			s.connCache.mu.Unlock()
+			if initialResume {
+				s.startConnectorReturnWorker(m, returnBuffer)
+			}
 			return
 		}
 		s.connCache.pumpActive[m] = true
 		s.connCache.mu.Unlock()
 
-		// The pump owns the channel state: only a pump that actually started
-		// may tear the mappings down when it exits. A Resume handled by the
-		// rebind path above must not run cleanup.
+		// The pump owns the channel state; a resume handled above must not run cleanup.
 		defer s.cleanupConnectorChannel(m)
 		defer func() {
 			s.connCache.mu.Lock()
@@ -2664,10 +2634,8 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 		}
 		boundBefore := initialResume
 		var reverseWS *WSConn
-		// pending keeps a payload whose write failed on a dropped provider
-		// link so it is retried on the rebind. Sealed frames must be retained
-		// too: dropping one would leave a hole in the peer's Noise nonce
-		// chain and kill the channel even though V1 tolerated the loss.
+		// pending preserves the exact next channel message across provider
+		// link failure so data and control frames retain their stream order.
 		var pending BaseMessage
 		// The first provider selection prefers the channel's reported bind. A
 		// V2 direct channel tells the relay which provider holds its dialed
@@ -2733,6 +2701,11 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 			if cur := s.connCache.channelIDToConnector[m]; cur == nil || cur == ws {
 				s.connCache.channelIDToConnector[m] = ws
 			}
+			returnBuffer := s.connCache.returnQueues[m]
+			if returnBuffer == nil {
+				returnBuffer = newOrphanData()
+				s.connCache.returnQueues[m] = returnBuffer
+			}
 			if connectorToken != "" {
 				s.connCache.channelIDToConnectorToken[m] = connectorToken
 			}
@@ -2741,28 +2714,25 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 				s.connCache.tokenCache[reverseToken] = append(s.connCache.tokenCache[reverseToken], m)
 			}
 			var queue chan BaseMessage
+			var queueDone <-chan struct{}
+			var queueBuffer *orphanData
 			if od, ok := s.connCache.orphanQueues[m]; ok {
 				if od.timer != nil {
 					od.timer.Stop()
+					od.timer = nil
 				}
+				queueBuffer = od
 				queue = od.queue
+				queueDone = od.done
 			}
 			if queue == nil {
-				// The buffer expired while waiting; recreate it so the
-				// channel keeps working instead of silently losing all data.
-				od := &orphanData{queue: make(chan BaseMessage, orphanDataQueueSize)}
-				s.connCache.orphanQueues[m] = od
-				queue = od.queue
+				queueBuffer = newOrphanData()
+				s.connCache.orphanQueues[m] = queueBuffer
+				queueBuffer.timer = time.AfterFunc(orphanDataTTL, func() { s.expireOrphanData(m, queueBuffer) })
+				queue = queueBuffer.queue
+				queueDone = queueBuffer.done
 			}
-			// Drain towards whoever currently owns the channel: after a
-			// connector reconnect the live link is the rebound one, not the
-			// link this pump started on.
-			drainTarget := s.connCache.channelIDToConnector[m]
 			s.connCache.mu.Unlock()
-
-			// First bind sends the original request; every rebind after a
-			// link drop sends Resume so the provider's existing channel is
-			// switched onto the new link instead of dialed again.
 			req := spec.bindMessage(boundBefore)
 			s.relay.logMessage(req, "send", ws.Label())
 			if err := reverseWS.WriteMessage(req); err != nil {
@@ -2776,16 +2746,7 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 			boundBefore = true
 			s.log.Trace().Str("channel_id", m.String()).Msg("Channel bound to provider")
 
-			// The connector side of the mapping is live again: replay any
-			// return-path data that arrived while the connector was away so
-			// those messages are not lost.
-			if drainTarget != nil {
-				s.drainConnectorReturn(m, drainTarget)
-			}
-
-			// Forward buffered (and subsequent) data in order. The queue
-			// outlives the buffer phase so data is never sent directly while
-			// draining; it is closed by channel cleanup.
+			s.startConnectorReturnWorker(m, returnBuffer)
 		drain:
 			for {
 				var msg BaseMessage
@@ -2798,22 +2759,27 @@ func (s *LinkSocksServer) startConnectorPumpSpec(spec connectorPumpSpec, initial
 						return
 					case <-pumpCtx.Done():
 						return
+					case <-queueDone:
+						return
 					case dm, ok := <-queue:
 						if !ok {
 							return
 						}
 						msg = dm
+						queueBuffer.notifySpace()
 					}
 				}
 				s.relay.logMessage(msg, "send", ws.Label())
 				if err := reverseWS.WriteMessage(msg); err != nil {
 					s.log.Debug().Err(err).Msg("Provider link dropped, rebinding")
-					switch msg.(type) {
-					case DataMessage, SealedMessage:
-						pending = msg
-					}
+					pending = msg
 					reverseWS = nil
 					break drain
+				}
+				if isTerminalChannelMessage(msg) {
+					s.cleanupConnectorChannel(m)
+					s.relay.disconnectChannel(m)
+					return
 				}
 			}
 		}
@@ -2838,19 +2804,45 @@ func containsChannelID(ids []uuid.UUID, id uuid.UUID) bool {
 	return false
 }
 
+func (s *LinkSocksServer) terminateOverloadedChannel(channelID uuid.UUID, source *WSConn, reason string) {
+	disconnect := DisconnectMessage{ChannelID: channelID, Error: reason}
+	targets := make(map[*WSConn]struct{}, 3)
+	if source != nil {
+		targets[source] = struct{}{}
+	}
+	s.connCache.mu.RLock()
+	if target := s.connCache.channelIDToConnector[channelID]; target != nil {
+		targets[target] = struct{}{}
+	}
+	if target := s.connCache.channelIDToClient[channelID]; target != nil {
+		targets[target] = struct{}{}
+	}
+	s.connCache.mu.RUnlock()
+
+	for target := range targets {
+		s.relay.logMessage(disconnect, "send", target.Label())
+		_ = target.WriteMessage(disconnect)
+	}
+	s.cleanupConnectorChannel(channelID)
+	s.relay.cleanupChannelState(channelID)
+}
+
+func (s *LinkSocksServer) enqueueLocalChannelMessage(channelID uuid.UUID, queue chan BaseMessage, msg BaseMessage, source *WSConn) {
+	err := enqueueChannelMessageWithTimeout(queue, msg, sharedDispatcherBackpressureWait, nil, s.relay.done)
+	if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+		s.log.Warn().Str("channel_id", channelID.String()).Msg("Channel receive queue remained full")
+		s.terminateOverloadedChannel(channelID, source, err.Error())
+	}
+}
+
 // routeConnectorData forwards a connector DataMessage to the mapped reverse
-// client. Data for a channel that is not bound yet is buffered with no
-// preconditions: fast-open pipelining delivers data before the channel
-// mapping is published, and the connect handler drains the buffer in order.
-// Buffered sends happen under the cache lock so cleanup can never close a
-// queue under a send; they are non-blocking and never stall the dispatcher.
+// client. Data for an unbound channel is retained until its pump binds it.
 func (s *LinkSocksServer) routeConnectorData(m DataMessage, src *WSConn) {
 	s.routeConnectorPayload(m.ChannelID, m, src)
 }
 
 // routeConnectorSealed forwards one protocol V2 ciphertext frame from a
-// connector to the mapped provider, exactly like routeConnectorData without
-// ever looking inside.
+// connector to the mapped provider without inspecting its contents.
 func (s *LinkSocksServer) routeConnectorSealed(m SealedMessage, src *WSConn) {
 	s.routeConnectorPayload(m.ChannelID, m, src)
 }
@@ -2859,69 +2851,196 @@ func (s *LinkSocksServer) routeConnectorPayload(channelID uuid.UUID, msg BaseMes
 	s.connCache.mu.RLock()
 	od, queued := s.connCache.orphanQueues[channelID]
 	targetWS := s.connCache.channelIDToClient[channelID]
-	if queued {
-		select {
-		case od.queue <- msg:
-			s.connCache.mu.RUnlock()
-			return
-		default:
-			s.connCache.mu.RUnlock()
-			s.log.Warn().Str("channel_id", channelID.String()).Msg("Orphan data queue full, dropping message")
-			return
-		}
-	}
 	s.connCache.mu.RUnlock()
+
+	if queued {
+		err := od.enqueueWithTimeout(msg, s.relay.done, sharedDispatcherBackpressureWait)
+		if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+			s.log.Warn().Str("channel_id", channelID.String()).Msg("Orphan data queue remained full")
+			s.terminateOverloadedChannel(channelID, src, err.Error())
+		}
+		return
+	}
 	if targetWS != nil {
 		s.relay.logMessage(msg, "send", src.Label())
 		if err := targetWS.WriteMessage(msg); err != nil {
-			s.log.Debug().Err(err).Msg("Failed to forward data message")
+			s.log.Debug().Err(err).Str("channel_id", channelID.String()).Msg("Failed to forward channel payload")
+			s.terminateOverloadedChannel(channelID, src, "channel payload delivery failed")
+			return
+		}
+		if isTerminalChannelMessage(msg) {
+			s.cleanupConnectorChannel(channelID)
+			s.relay.disconnectChannel(channelID)
 		}
 		return
 	}
-	s.bufferOrphanPayload(channelID, msg)
+	s.bufferOrphanPayload(channelID, msg, src)
 }
 
-// bufferConnectorReturn retains return-path messages (provider -> connector)
-// that could not be delivered because the connector link was down. It is
-// replayed onto the reconnected link by rebindConnectorChannels, or dropped
-// after orphanDataTTL if the connector never returns.
-func (s *LinkSocksServer) bufferConnectorReturn(channelID uuid.UUID, m BaseMessage) {
+// bufferConnectorReturn serializes all provider-to-connector traffic through
+// one bounded queue so a reconnect cannot reorder newer frames ahead of
+// messages that were waiting for the previous connector link.
+func (s *LinkSocksServer) bufferConnectorReturn(channelID uuid.UUID, m BaseMessage, source *WSConn) {
 	s.connCache.mu.Lock()
 	od, ok := s.connCache.returnQueues[channelID]
 	if !ok {
-		od = &orphanData{queue: make(chan BaseMessage, orphanDataQueueSize)}
+		od = newOrphanData()
 		s.connCache.returnQueues[channelID] = od
-		od.timer = time.AfterFunc(orphanDataTTL, func() { s.expireConnectorReturn(channelID) })
+	}
+	if od.timer == nil {
+		od.timer = time.AfterFunc(orphanDataTTL, func() { s.expireConnectorReturn(channelID, od) })
+	}
+	s.connCache.mu.Unlock()
+
+	err := od.enqueueWithTimeout(m, s.relay.done, sharedDispatcherBackpressureWait)
+	if err == nil {
+		s.log.Trace().Str("channel_id", channelID.String()).Msg("Buffered return-path data for connector link")
+		s.startConnectorReturnWorker(channelID, od)
+		return
+	}
+	if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+		s.log.Warn().Str("channel_id", channelID.String()).Msg("Return-path data queue remained full")
+		s.terminateOverloadedChannel(channelID, source, err.Error())
+	}
+}
+
+func (s *LinkSocksServer) startConnectorReturnWorker(channelID uuid.UUID, expected *orphanData) {
+	if expected == nil {
+		return
+	}
+	expected.sendMu.Lock()
+	expected.initializeLocked()
+	if expected.closed {
+		expected.sendMu.Unlock()
+		return
+	}
+	if !expected.workerStarted {
+		expected.workerStarted = true
+		go s.runConnectorReturnWorker(channelID, expected)
 	}
 	select {
-	case od.queue <- m:
-		s.connCache.mu.Unlock()
-		s.log.Trace().Str("channel_id", channelID.String()).Msg("Buffered return-path data for connector link")
+	case expected.wake <- struct{}{}:
 	default:
-		s.connCache.mu.Unlock()
-		s.log.Warn().Str("channel_id", channelID.String()).Msg("Return-path data queue full, dropping message")
+	}
+	expected.sendMu.Unlock()
+}
+
+func (s *LinkSocksServer) runConnectorReturnWorker(channelID uuid.UUID, od *orphanData) {
+	od.sendMu.Lock()
+	od.initializeLocked()
+	done := od.done
+	wake := od.wake
+	od.sendMu.Unlock()
+
+	var failedTarget *WSConn
+	for {
+		select {
+		case <-done:
+			return
+		case <-wake:
+		}
+
+		for {
+			s.connCache.mu.RLock()
+			target := s.connCache.channelIDToConnector[channelID]
+			s.connCache.mu.RUnlock()
+			if target == nil || target == failedTarget {
+				break
+			}
+
+			od.sendMu.Lock()
+			if od.closed {
+				od.sendMu.Unlock()
+				return
+			}
+			var msg BaseMessage
+			hasMessage := false
+			select {
+			case msg = <-od.queue:
+				od.notifySpaceLocked()
+				hasMessage = true
+			default:
+			}
+			od.sendMu.Unlock()
+			if !hasMessage {
+				break
+			}
+
+			s.relay.logMessage(msg, "send", target.Label())
+			if err := target.WriteMessage(msg); err != nil {
+				s.log.Debug().Err(err).Str("channel_id", channelID.String()).Msg("Failed to deliver buffered return-path data")
+				od.sendMu.Lock()
+				if od.closed {
+					od.sendMu.Unlock()
+					return
+				}
+				merged := append([]BaseMessage{msg}, drainQueue(od.queue)...)
+				if len(merged) > cap(od.queue) {
+					od.sendMu.Unlock()
+					s.terminateOverloadedChannel(channelID, target, "buffered return data exceeded queue capacity after connector link failure")
+					return
+				}
+				for _, buffered := range merged {
+					od.queue <- buffered
+				}
+				if len(od.queue) < cap(od.queue) {
+					od.notifySpaceLocked()
+				}
+				od.sendMu.Unlock()
+				failedTarget = target
+				break
+			}
+			failedTarget = nil
+			if isTerminalChannelMessage(msg) {
+				s.cleanupConnectorChannel(channelID)
+				s.relay.disconnectChannel(channelID)
+				return
+			}
+		}
 	}
 }
 
-// expireConnectorReturn drops buffered return-path data whose connector link
-// never came back within orphanDataTTL.
-func (s *LinkSocksServer) expireConnectorReturn(channelID uuid.UUID) {
+func (s *LinkSocksServer) drainConnectorReturn(channelID uuid.UUID, target *WSConn) {
+	if target == nil {
+		return
+	}
+	s.connCache.mu.RLock()
+	od := s.connCache.returnQueues[channelID]
+	s.connCache.mu.RUnlock()
+	s.startConnectorReturnWorker(channelID, od)
+}
+
+// expireConnectorReturn terminates a channel whose connector did not return
+// before its buffered response data expired.
+func (s *LinkSocksServer) expireConnectorReturn(channelID uuid.UUID, expected *orphanData) {
 	s.connCache.mu.Lock()
 	od, ok := s.connCache.returnQueues[channelID]
-	if !ok {
+	if !ok || od != expected {
 		s.connCache.mu.Unlock()
 		return
 	}
-	// The connector link is back (or a rebind happened): a drain will take
-	// the data, keep the queue intact.
 	if _, bound := s.connCache.channelIDToConnector[channelID]; bound {
+		od.timer = nil
 		s.connCache.mu.Unlock()
 		return
 	}
 	delete(s.connCache.returnQueues, channelID)
-	close(od.queue)
+	od.close()
 	s.connCache.mu.Unlock()
-	s.log.Warn().Str("channel_id", channelID.String()).Msg("Dropped buffered return-path data for channel that never reconnected")
+
+	s.log.Warn().Str("channel_id", channelID.String()).Msg("Connector did not reconnect before buffered data expired")
+	s.terminateOverloadedChannel(channelID, nil, "connector did not reconnect before buffered data expired")
+}
+
+func isTerminalChannelMessage(msg BaseMessage) bool {
+	switch m := msg.(type) {
+	case DisconnectMessage:
+		return !m.CloseWrite
+	case ConnectResponseMessage:
+		return !m.Success
+	default:
+		return false
+	}
 }
 
 // drainQueue non-blockingly empties a buffered message queue.
@@ -2937,81 +3056,45 @@ func drainQueue(q chan BaseMessage) []BaseMessage {
 	}
 }
 
-// drainConnectorReturn forwards buffered return-path data onto a (re)bound
-// connector link. It is called after the channel mapping is published, so
-// replayed data can never overtake a fresh ReturnPathMessage stream.
-func (s *LinkSocksServer) drainConnectorReturn(channelID uuid.UUID, target *WSConn) {
-	s.connCache.mu.Lock()
-	od, ok := s.connCache.returnQueues[channelID]
-	if !ok {
-		s.connCache.mu.Unlock()
-		return
-	}
-	pending := drainQueue(od.queue)
-	s.connCache.mu.Unlock()
-
-	for i, msg := range pending {
-		s.relay.logMessage(msg, "send", target.Label())
-		if err := target.WriteMessage(msg); err != nil {
-			s.log.Debug().Err(err).Msg("Failed to deliver buffered return-path data")
-			// The fresh link died mid-drain. Requeue the failed message and
-			// everything after it ahead of any data that arrived meanwhile,
-			// so the original order is preserved.
-			s.connCache.mu.Lock()
-			if od, ok := s.connCache.returnQueues[channelID]; ok {
-				merged := append(append([]BaseMessage(nil), pending[i:]...), drainQueue(od.queue)...)
-				for _, m := range merged {
-					select {
-					case od.queue <- m:
-					default:
-						s.log.Warn().Str("channel_id", channelID.String()).Msg("Return-path data queue full, dropping message")
-					}
-				}
-			}
-			s.connCache.mu.Unlock()
-			return
-		}
-	}
-}
-
-// bufferOrphanPayload retains frames until the channel is bound or its queue expires.
-func (s *LinkSocksServer) bufferOrphanPayload(channelID uuid.UUID, msg BaseMessage) {
+// bufferOrphanPayload retains frames until the channel pump binds the provider.
+func (s *LinkSocksServer) bufferOrphanPayload(channelID uuid.UUID, msg BaseMessage, source *WSConn) {
 	s.connCache.mu.Lock()
 	od, ok := s.connCache.orphanQueues[channelID]
 	if !ok {
-		od = &orphanData{queue: make(chan BaseMessage, orphanDataQueueSize)}
+		od = newOrphanData()
 		s.connCache.orphanQueues[channelID] = od
-		od.timer = time.AfterFunc(orphanDataTTL, func() { s.expireOrphanData(channelID) })
+		od.timer = time.AfterFunc(orphanDataTTL, func() { s.expireOrphanData(channelID, od) })
 	}
-	select {
-	case od.queue <- msg:
-		s.connCache.mu.Unlock()
+	s.connCache.mu.Unlock()
+
+	err := od.enqueueWithTimeout(msg, s.relay.done, sharedDispatcherBackpressureWait)
+	if err == nil {
 		s.log.Trace().Str("channel_id", channelID.String()).Msg("Buffered data for unbound channel")
-	default:
-		s.connCache.mu.Unlock()
-		s.log.Warn().Str("channel_id", channelID.String()).Msg("Orphan data queue full, dropping message")
+		return
+	}
+	if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+		s.log.Warn().Str("channel_id", channelID.String()).Msg("Orphan data queue remained full")
+		s.terminateOverloadedChannel(channelID, source, err.Error())
 	}
 }
 
 // reserveOrphanQueue ensures a per-channel buffer exists before the async
-// provider lookup publishes the channel mapping, so data for the channel is
-// never dropped in between.
+// provider lookup publishes the channel mapping.
 func (s *LinkSocksServer) reserveOrphanQueue(channelID uuid.UUID) {
 	s.connCache.mu.Lock()
 	if _, ok := s.connCache.orphanQueues[channelID]; !ok {
-		od := &orphanData{queue: make(chan BaseMessage, orphanDataQueueSize)}
+		od := newOrphanData()
 		s.connCache.orphanQueues[channelID] = od
-		od.timer = time.AfterFunc(orphanDataTTL, func() { s.expireOrphanData(channelID) })
+		od.timer = time.AfterFunc(orphanDataTTL, func() { s.expireOrphanData(channelID, od) })
 	}
 	s.connCache.mu.Unlock()
 }
 
-// expireOrphanData drops buffered data whose channel never became bound
-// within orphanDataTTL.
-func (s *LinkSocksServer) expireOrphanData(channelID uuid.UUID) {
+// expireOrphanData terminates a channel whose provider binding never completed.
+func (s *LinkSocksServer) expireOrphanData(channelID uuid.UUID, expected *orphanData) {
 	s.connCache.mu.Lock()
 	od, ok := s.connCache.orphanQueues[channelID]
-	if !ok {
+	if !ok || od != expected {
 		s.connCache.mu.Unlock()
 		return
 	}
@@ -3020,10 +3103,12 @@ func (s *LinkSocksServer) expireOrphanData(channelID uuid.UUID) {
 		return
 	}
 	delete(s.connCache.orphanQueues, channelID)
-	close(od.queue)
 	s.removeConnectorChannelIndexLocked(channelID)
+	od.close()
 	s.connCache.mu.Unlock()
-	s.log.Warn().Str("channel_id", channelID.String()).Msg("Dropped buffered data for channel that never connected")
+
+	s.log.Warn().Str("channel_id", channelID.String()).Msg("Provider binding did not complete before buffered data expired")
+	s.terminateOverloadedChannel(channelID, nil, "provider binding timed out before buffered data was delivered")
 }
 
 // cleanupConnectorChannel removes all server-side state for a connector
@@ -3036,21 +3121,14 @@ func (s *LinkSocksServer) cleanupConnectorChannel(channelID uuid.UUID) {
 	delete(s.connCache.channelIDToConnector, channelID)
 	s.removeConnectorChannelIndexLocked(channelID)
 	if od, ok := s.connCache.orphanQueues[channelID]; ok {
-		// Closing the queue is safe: buffered sends hold the cache lock, so
-		// a concurrent sender cannot write to a closed channel.
-		if od.timer != nil {
-			od.timer.Stop()
-		}
 		delete(s.connCache.orphanQueues, channelID)
-		close(od.queue)
+		od.close()
 	}
 	if od, ok := s.connCache.returnQueues[channelID]; ok {
-		if od.timer != nil {
-			od.timer.Stop()
-		}
 		delete(s.connCache.returnQueues, channelID)
-		close(od.queue)
+		od.close()
 	}
+	delete(s.connCache.pumpActive, channelID)
 	s.connCache.mu.Unlock()
 }
 
@@ -3174,34 +3252,31 @@ func (s *LinkSocksServer) waitForClients(ctx context.Context, token string, addr
 	}
 }
 
-// handleSocksRequest handles incoming SOCKS5 connection
+// handleSocksRequest handles incoming local proxy connections.
 func (s *LinkSocksServer) handleSocksRequest(ctx context.Context, socksConn net.Conn, addr net.Addr, token string) error {
+	defer releaseProxyHandshake(ctx)
 	stopClose := context.AfterFunc(ctx, func() { _ = socksConn.Close() })
 	defer stopClose()
-	// Wait for clients to be available
+
 	if err := s.waitForClients(ctx, token, addr); err != nil {
-		return s.relay.RefuseLocalProxyRequest(socksConn, 3)
+		return s.relay.refuseLocalProxyRequest(ctx, socksConn, 3)
 	}
-	// Get WebSocket connection using round-robin with basic liveness check (ping)
-	var ws *WSConn
-	var err error
-	// Determine number of attempts based on current clients
+
 	s.mu.RLock()
 	maxAttempts := len(s.tokenClients[token])
 	s.mu.RUnlock()
 	if maxAttempts == 0 {
-		s.log.Warn().Int("port", s.tokens[token]).Msg("No available client for local proxy port")
-		return s.relay.RefuseLocalProxyRequest(socksConn, 3)
+		return s.relay.refuseLocalProxyRequest(ctx, socksConn, 3)
 	}
 
+	var ws *WSConn
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var err error
 		ws, err = s.getNextWebSocket(token)
 		if err != nil {
-			s.log.Warn().Int("port", s.tokens[token]).Msg("No available client for local proxy port")
-			return s.relay.RefuseLocalProxyRequest(socksConn, 3)
+			return s.relay.refuseLocalProxyRequest(ctx, socksConn, 3)
 		}
-		// Quick liveness probe to avoid choosing a dead socket
-		if pingErr := ws.SyncWriteControl(websocket.PingMessage, nil, time.Now().Add(1*time.Second)); pingErr != nil {
+		if pingErr := ws.SyncWriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)); pingErr != nil {
 			s.log.Debug().Str("ws_label", ws.Label()).Msg("WS ping failed, trying next client")
 			continue
 		}
@@ -3209,7 +3284,6 @@ func (s *LinkSocksServer) handleSocksRequest(ctx context.Context, socksConn net.
 		break
 	}
 
-	// Get authentication info and token-level access control if configured
 	var username, password string
 	var tokenAC *AccessControl
 	s.mu.RLock()
@@ -3220,12 +3294,9 @@ func (s *LinkSocksServer) handleSocksRequest(ctx context.Context, socksConn net.
 	}
 	s.mu.RUnlock()
 
-	// Attach token-level access control so relay checks apply per-token rules
 	if tokenAC != nil {
 		ctx = withAccessControl(ctx, tokenAC)
 	}
-
-	// Handle SOCKS5 / HTTP proxy request using hybrid local proxy demux
 	return s.relay.HandleLocalProxyRequest(ctx, ws, socksConn, username, password)
 }
 
@@ -3304,6 +3375,13 @@ func (s *LinkSocksServer) runSocksServer(ctx context.Context, token string, sock
 func (s *LinkSocksServer) serveSocksListener(ctx context.Context, token string, listener net.Listener) error {
 	s.log.Debug().Str("addr", listener.Addr().String()).Msg("Local proxy server started (SOCKS5 + HTTP)")
 
+	s.proxyHandshakeLimiterOnce.Do(func() {
+		if s.proxyHandshakeLimiter == nil {
+			s.proxyHandshakeLimiter = newProxyHandshakeLimiter(maxConcurrentProxyHandshakes)
+		}
+	})
+	limiter := s.proxyHandshakeLimiter
+
 	tcpListener := listener.(*net.TCPListener)
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -3330,17 +3408,53 @@ func (s *LinkSocksServer) serveSocksListener(ctx context.Context, token string, 
 			return nil
 		}
 
-		go func(conn net.Conn) {
+		release, acquired := limiter.tryAcquire()
+		if !acquired {
+			s.log.Warn().Int("limit", maxConcurrentProxyHandshakes).Msg("Local proxy handshake capacity reached")
+			_ = conn.Close()
+			continue
+		}
+		connCtx := withProxyHandshakeLease(ctx, release)
+		go func(conn net.Conn, requestCtx context.Context) {
+			defer releaseProxyHandshake(requestCtx)
 			defer conn.Close()
-			if err := s.handleSocksRequest(ctx, conn, conn.RemoteAddr(), token); err != nil && !errors.Is(err, context.Canceled) {
+			if err := s.handleSocksRequest(requestCtx, conn, conn.RemoteAddr(), token); err != nil && !errors.Is(err, context.Canceled) {
 				if errors.Is(err, io.EOF) {
 					s.log.Debug().Err(err).Msg("Error handling local proxy request")
 				} else {
 					s.log.Warn().Err(err).Msg("Error handling local proxy request")
 				}
 			}
-		}(conn)
+		}(conn, connCtx)
 	}
+}
+
+func (s *LinkSocksServer) closeConnectorCache() {
+	s.connCache.mu.Lock()
+	for channelID, od := range s.connCache.orphanQueues {
+		delete(s.connCache.orphanQueues, channelID)
+		od.close()
+	}
+	for channelID, od := range s.connCache.returnQueues {
+		delete(s.connCache.returnQueues, channelID)
+		od.close()
+	}
+	for channelID := range s.connCache.channelIDToClient {
+		delete(s.connCache.channelIDToClient, channelID)
+	}
+	for channelID := range s.connCache.channelIDToConnector {
+		delete(s.connCache.channelIDToConnector, channelID)
+	}
+	for channelID := range s.connCache.channelIDToConnectorToken {
+		delete(s.connCache.channelIDToConnectorToken, channelID)
+	}
+	for token := range s.connCache.tokenCache {
+		delete(s.connCache.tokenCache, token)
+	}
+	for channelID := range s.connCache.pumpActive {
+		delete(s.connCache.pumpActive, channelID)
+	}
+	s.connCache.mu.Unlock()
 }
 
 // Close gracefully shuts down the LinkSocksServer
@@ -3366,6 +3480,7 @@ func (s *LinkSocksServer) Close() {
 		s.cancelFunc()
 		s.cancelFunc = nil
 	}
+	s.closeConnectorCache()
 
 	// Stop optional direct rendezvous UDP listener.
 	if s.directRendezvousCancel != nil {

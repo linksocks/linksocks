@@ -16,18 +16,18 @@ import (
 )
 
 const (
-	MaxWebSocketMessageSize = 32 * 1024 * 1024 // 32MB max message size
+	MaxWebSocketMessageSize   = 32 * 1024 * 1024 // 32MB web publishing message limit
+	MaxChannelDataSize        = 1024 * 1024      // 1MB maximum channel payload
+	maxSealedChannelFrameSize = MaxChannelDataSize + 1024
+	maxChannelFrameSize       = MaxChannelDataSize + 2048
 	// defaultWriteTimeout bounds a single WebSocket write so a half-open
 	// link cannot block a dispatcher or forwarding loop forever.
 	defaultWriteTimeout = 60 * time.Second
-	// defaultPingInterval is how often a keepalive pings the peer so a
-	// half-open link is detected and cleaned up.
+	// defaultPingInterval is how often a link sends a keepalive ping.
 	defaultPingInterval = 30 * time.Second
-	// readTimeout is how long a link may be silent (no frame at all) before
-	// the dispatcher treats it as dead. Two missed ping rounds are fatal.
+	// readTimeout bounds silence between inbound frames.
 	readTimeout = 2 * defaultPingInterval
-	// connStaleAfter is how long a link may go without a pong before its
-	// channels are considered owned by a dead link.
+	// connStaleAfter bounds how long a link may go without a pong.
 	connStaleAfter = 3 * defaultPingInterval
 )
 
@@ -150,10 +150,9 @@ func NewWSConn(conn *websocket.Conn, label string, logger zerolog.Logger) *WSCon
 	}
 	wsConn.protocolVersion.Store(int32(ProtocolVersion))
 
-	// Set read limit
-	conn.SetReadLimit(MaxWebSocketMessageSize)
+	// Channel links carry bounded protocol frames; web publishing uses its own connection limit.
+	conn.SetReadLimit(maxChannelFrameSize)
 	wsConn.armReadDeadline()
-
 	// Install the pong handler once, before the read loop starts.
 	conn.SetPongHandler(func(payload string) error {
 		now := time.Now()
@@ -264,6 +263,10 @@ func (c *WSConn) RTT() time.Duration {
 // SyncWriteBinary performs a mutex-protected WebSocket binary write with a
 // bounded write deadline, so a dead link cannot block callers indefinitely.
 func (c *WSConn) SyncWriteBinary(data []byte) error {
+	if len(data) > maxChannelFrameSize {
+		return errors.New("websocket channel frame exceeds maximum size")
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout)); err != nil {

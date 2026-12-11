@@ -1,6 +1,6 @@
 module github.com/linksocks/linksocks
 
-go 1.25.0
+go 1.26.11
 
 // These versions were tagged by mistake during development and are superseded
 // by v1.14.0, which is the first release of that work. Module proxies cache

@@ -16,7 +16,7 @@ import (
 
 const (
 	directQUICFrameHeaderLen                       = 4
-	directQUICMaxFrameSize                         = MaxWebSocketMessageSize
+	directQUICMaxFrameSize                         = maxChannelFrameSize
 	directQUICAcceptTimeout                        = 5 * time.Second
 	directQUICPlaneClosedCode quic.StreamErrorCode = 1
 )

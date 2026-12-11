@@ -37,8 +37,8 @@ pip install -e .
 
 ### Requirements
 
-- Python 3.8 or later
-- Go 1.19 or later (for building from source)
+- Python 3.9 or later
+- Go 1.26.11 or later (for building from source; see `go.mod` for the minimum version)
 
 ## Quick Start
 
@@ -559,7 +559,7 @@ print(f"Token: {result.token}, Port: {result.port}")
 
 ### Common Issues
 
-1. **Import Error**: Make sure Go 1.19+ is installed when building from source
+1. **Import Error**: Make sure the Go version specified in `go.mod` or newer is installed when building from source
 2. **Connection Refused**: Check that server is running and ports are correct
 3. **Authentication Failed**: Verify tokens match between server and client
 4. **Port Already in Use**: Choose different ports or check for existing processes

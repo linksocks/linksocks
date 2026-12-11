@@ -60,17 +60,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Drafts are only visible through the REST API: the CLI's release
-          # list and the releases-by-tag endpoint both hide them.
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq '.[] | select(.draft) | [.id, .tag_name] | @tsv' |
-            while IFS=$'\t' read -r id tag; do
-              [ -n "$tag" ] || continue
-              if ! git ls-remote --tags origin "refs/tags/$tag" | grep -q .; then
-                echo "Deleting draft release $id: its tag $tag no longer exists"
-                gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
-              fi
-            done
+          set -euo pipefail
+          # Complete the listing before deleting any drafts.
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft) | [.id, .tag_name] | @tsv')
+          while IFS=$'\t' read -r id tag; do
+            [ -n "$tag" ] || continue
+            if git ls-remote --exit-code --refs --tags origin "refs/tags/$tag" >/dev/null; then
+              continue
+            else
+              status=$?
+            fi
+            if [ "$status" -ne 2 ]; then
+              echo "::error::Could not verify tag $tag (git exit $status); preserving its draft"
+              exit 1
+            fi
+            echo "Deleting draft release $id: its tag $tag no longer exists"
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done <<< "$drafts"
 
       # The action looks releases up by tag, and that endpoint never returns a
       # draft, so a draft created by an earlier run for the same tag was left
@@ -79,10 +86,12 @@ jobs:
       - name: Create or update the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag_info.outputs.tag_name }}
         run: |
-          TAG="${{ steps.tag_info.outputs.tag_name }}"
+          set -euo pipefail
           IDS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" | sort -n)
+            --jq '.[] | select(.draft) | [.id, .tag_name] | @tsv' | \
+            awk -F '\t' -v tag="$TAG" '$2 == tag { print $1 }' | sort -n)
           KEEP=$(echo "$IDS" | tail -1)
           for id in $IDS; do
             if [ "$id" != "$KEEP" ]; then
@@ -97,6 +106,6 @@ jobs:
               -f body="$(cat changelog.md)" > /dev/null
           else
             echo "Creating draft release for $TAG"
-            gh release create "$TAG" --draft --title "Release $TAG" --notes-file changelog.md \
+            gh release create "$TAG" --verify-tag --draft --title "Release $TAG" --notes "$(cat changelog.md)" \
               --generate-notes > /dev/null
           fi

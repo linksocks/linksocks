@@ -178,8 +178,9 @@ type directQUICChannelWriter struct {
 	// remote version field whenever the direct peer state resets, and a
 	// sealed channel must not be swapped to the plaintext relay writer
 	// because of that transient zero.
-	sealedResume     atomic.Bool
-	peerCapabilities atomic.Uint32
+	sealedResume       atomic.Bool
+	plaintextMigration atomic.Bool
+	peerCapabilities   atomic.Uint32
 }
 
 // latchSealedResume records the sealed-resume contract for this writer from
@@ -188,6 +189,16 @@ func (w *directQUICChannelWriter) latchSealedResume(version byte) {
 	if protocolMajor(version) == protocolMajor(ProtocolVersionV2) {
 		w.sealedResume.Store(true)
 	}
+}
+
+func (w *directQUICChannelWriter) latchPlaintextMigration(version byte) {
+	if protocolUsesPlaintextMigration(version) {
+		w.plaintextMigration.Store(true)
+	}
+}
+
+func (w *directQUICChannelWriter) usesMigration(protocol string) bool {
+	return w.plaintextMigration.Load() || (w.sealedResume.Load() && protocol == "tcp")
 }
 
 func (w *directQUICChannelWriter) latchPeerCapabilities(capabilities uint32) {
@@ -216,6 +227,7 @@ func newDirectQUICDialWriter(ctx context.Context, c *LinkSocksClient, p *DirectQ
 		capabilities := c.directRemoteCapabilities
 		c.directMu.Unlock()
 		w.latchSealedResume(version)
+		w.latchPlaintextMigration(version)
 		w.latchPeerCapabilities(capabilities)
 	}
 	return w
@@ -299,9 +311,9 @@ func (w *directQUICChannelWriter) WriteMessage(msg BaseMessage) error {
 		// resets, or a live sealed channel could be swapped to the plaintext
 		// relay writer when a version field is transiently zero.
 		w.latchSealedResume(remoteProtocolVersion)
+		w.latchPlaintextMigration(remoteProtocolVersion)
 		w.latchPeerCapabilities(remoteCapabilities)
-		channel.enableMigration(protocolUsesPlaintextMigration(remoteProtocolVersion) ||
-			protocolUsesSealedResume(remoteProtocolVersion, req.Protocol))
+		channel.enableMigration(w.usesMigration(req.Protocol))
 		if w.sealedResume.Load() && req.Protocol == "tcp" && w.c.relay.secure != nil {
 			// The entry side owns the resume handshake; this writer is its
 			// direct transport, and a failure here re-establishes the channel
@@ -319,8 +331,9 @@ func (w *directQUICChannelWriter) WriteMessage(msg BaseMessage) error {
 			}
 		}
 		if !req.Resume {
-			// Report the direct peer's session to the relay so a later sealed
-			// resume reaches the machine that holds the dialed connection
+			// Report this channel's direct binding to the relay. The relay
+			// cannot see the direct stream, and a later sealed resume must be
+			// routed to this machine, which holds the dialed connection
 			// instead of a fresh round-robin pick. V1 needs the bind for
 			// migration and fails without it; for V2 it only guides resume
 			// routing, so a relay link that is down must not take the live
@@ -343,7 +356,6 @@ func (w *directQUICChannelWriter) WriteMessage(msg BaseMessage) error {
 	}
 	return ch.WriteMessage(msg)
 }
-
 func (w *directQUICChannelWriter) startReadLoop() {
 	if w.c == nil || w.disableReadLoop {
 		return
@@ -474,13 +486,13 @@ func (c *LinkSocksClient) directQUICChannelReadLoop(ctx context.Context, ch *dir
 					c.relay.disconnectChannelAtGeneration(channelID, channel, writerGen)
 				}
 			} else if queue, ok := c.relay.messageQueues.Load(m.ChannelID); ok {
-				select {
-				case queue.(chan BaseMessage) <- m:
-				case <-ctx.Done():
-					return
-				case <-time.After(2 * time.Second):
-					c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Timeout delivering direct QUIC connect response")
+				err := enqueueChannelMessageWithTimeout(queue.(chan BaseMessage), m, directQueueFullWait, ctx.Done(), c.relay.done)
+				if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+					c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Direct QUIC connect response queue remained full")
+					c.relay.terminateChannelBackpressure(m.ChannelID, err.Error())
 				}
+			} else {
+				c.relay.terminateChannelBackpressure(m.ChannelID, errChannelQueueUnavailable.Error())
 			}
 
 		case DisconnectMessage:
@@ -557,71 +569,45 @@ func (c *LinkSocksClient) deliverDataMessage(msg DataMessage) {
 
 // done releases a receive-queue wait when the transport or secure session owning the read loop is stopping.
 func (c *LinkSocksClient) deliverDataMessageUntil(msg DataMessage, done <-chan struct{}) {
+	c.deliverDataMessageUntilWithTimeout(msg, done, directQueueFullWait)
+}
+
+func (c *LinkSocksClient) deliverDataMessageUntilWithTimeout(msg DataMessage, done <-chan struct{}, timeout time.Duration) {
 	if channel, ok := c.relay.logicalChannel(msg.ChannelID); ok {
 		channel.receiveMu.Lock()
 		defer channel.receiveMu.Unlock()
 		if !channel.acceptData(msg) {
 			if channel.isDuplicate(msg.Sequence) {
 				_ = channel.acknowledgeMessage(msg.Sequence)
+			} else {
+				c.relay.terminateChannelBackpressure(msg.ChannelID, "received out-of-order channel data")
 			}
 			return
 		}
-		if queue, ok := c.relay.messageQueues.Load(msg.ChannelID); ok {
-			queueCh := queue.(chan BaseMessage)
-			select {
-			case <-done:
-				channel.rejectData(msg.Sequence)
-				return
-			default:
-			}
-			select {
-			case queueCh <- msg:
-				return
-			default:
-			}
-			// The queue is full: wait for the consumer instead of dropping.
-			// Sequenced data must never be lost silently; close the channel if
-			// the queue makes no progress within the wait budget.
-			timer := time.NewTimer(directQueueFullWait)
-			defer timer.Stop()
-			select {
-			case queueCh <- msg:
-				return
-			case <-timer.C:
-				c.log.Error().Str("channel_id", msg.ChannelID.String()).
-					Msg("Receive queue stayed full; closing channel instead of dropping sequenced data")
-				channel.rejectData(msg.Sequence)
-				c.relay.disconnectChannel(msg.ChannelID)
-			case <-done:
-				channel.rejectData(msg.Sequence)
-			}
-		} else {
+		queue, exists := c.relay.messageQueues.Load(msg.ChannelID)
+		if !exists {
 			channel.rejectData(msg.Sequence)
+			c.relay.terminateChannelBackpressure(msg.ChannelID, errChannelQueueUnavailable.Error())
+			return
+		}
+		err := enqueueChannelMessageWithTimeout(queue.(chan BaseMessage), msg, timeout, done, c.relay.done)
+		if err != nil {
+			channel.rejectData(msg.Sequence)
+			if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+				c.log.Error().Str("channel_id", msg.ChannelID.String()).Msg("Receive queue stayed full; closing channel")
+				c.relay.terminateChannelBackpressure(msg.ChannelID, err.Error())
+			}
 		}
 		return
 	}
+
 	if queue, ok := c.relay.messageQueues.Load(msg.ChannelID); ok {
-		queueCh := queue.(chan BaseMessage)
-		select {
-		case <-done:
-			return
-		default:
-		}
-		select {
-		case queueCh <- msg:
-			return
-		default:
-		}
-		timer := time.NewTimer(directQueueFullWait)
-		defer timer.Stop()
-		select {
-		case queueCh <- msg:
-		case <-timer.C:
-			c.log.Warn().Str("channel_id", msg.ChannelID.String()).Msg("Receive queue stayed full, dropping unsequenced data")
-		case <-done:
+		err := enqueueChannelMessageWithTimeout(queue.(chan BaseMessage), msg, timeout, done, c.relay.done)
+		if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+			c.log.Error().Str("channel_id", msg.ChannelID.String()).Msg("Receive queue stayed full; closing channel")
+			c.relay.terminateChannelBackpressure(msg.ChannelID, err.Error())
 		}
 		return
 	}
-	// The channel is not bound yet; retain data until its binding is established.
-	c.relay.bufferOrphanData(msg)
+	c.relay.bufferOrphanDataWithTimeout(msg, timeout)
 }

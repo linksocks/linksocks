@@ -36,6 +36,7 @@ func (c *proxyTestConn) Read(p []byte) (int, error) {
 
 func (c *proxyTestConn) Write(p []byte) (int, error) { return c.output.Write(p) }
 func (c *proxyTestConn) Close() error                { c.closed = true; return nil }
+func (c *proxyTestConn) SetDeadline(time.Time) error { return nil }
 
 func TestProxyRefusalHandlesFragmentedSOCKS5(t *testing.T) {
 	r := NewRelay(zerolog.Nop(), NewDefaultRelayOption())

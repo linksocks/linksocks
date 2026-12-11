@@ -14,6 +14,7 @@ import platform
 import tempfile
 import tarfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from setuptools import setup, find_packages
 import setuptools
@@ -21,22 +22,21 @@ from urllib.request import urlretrieve
 from setuptools.command.sdist import sdist as _sdist
 from setuptools.command.build_py import build_py as _build_py
 from setuptools.command.develop import develop as _develop
-from setuptools.command.install import install as _install
+
 from typing import Optional
 
 # Get the current directory
 here = Path(__file__).parent.absolute()
 
 # Global variables
-_temp_go_dir = None
+
 _temp_py_venv_dir = None
 
 def _read_go_directive_from_mod() -> Optional[str]:
     """Read the `go` version line from go.mod (project root or nearby copies)."""
     candidates = [
-        here.parent.parent / "go.mod",
         here / "go.mod",
-        Path.cwd() / "go.mod",
+        here.parent.parent / "go.mod",
     ]
     for candidate in candidates:
         try:
@@ -63,9 +63,9 @@ def _parse_go_directive(version: str) -> tuple[int, int, int]:
     return tuple(parts[:3])  # type: ignore[return-value]
 
 
-_GO_DIRECTIVE = _read_go_directive_from_mod() or "1.25.0"
+_GO_DIRECTIVE = _read_go_directive_from_mod() or "1.26.11"
 GO_MIN_VERSION = _parse_go_directive(_GO_DIRECTIVE)
-GO_MIN_VERSION_TEXT = f"{GO_MIN_VERSION[0]}.{GO_MIN_VERSION[1]}+"
+GO_MIN_VERSION_TEXT = _GO_DIRECTIVE
 # Bootstrap downloads need a concrete toolchain; prefer the go.mod directive.
 GO_BOOTSTRAP_VERSION = _GO_DIRECTIVE
 
@@ -99,54 +99,16 @@ extras_require = {
     ],
 }
 
-def prepare_go_sources():
-    """Prepare Go source files by copying them to linksocks_go directory."""
-    go_src_dir = here / "linksocks_go"
-    zone_src_dir = here / "zone"
-    
-    # If linksocks_go already exists (e.g., from source distribution), use it
-    if (go_src_dir / "_python.go").exists() and zone_src_dir.exists():
-        print(f"Using existing Go sources in {go_src_dir}")
-        return go_src_dir
-    
-    print("Preparing Go source files...")
-    
-    # Try to find project root (go up from _bindings/python/)
+def go_source_layout():
     project_root = here.parent.parent
-    if not (project_root / "go.mod").exists():
-        raise FileNotFoundError("Cannot find project root with go.mod file")
-    
-    # Create linksocks_go directory
-    if go_src_dir.exists():
-        shutil.rmtree(go_src_dir)
-    go_src_dir.mkdir()
-    
-    # Copy go.mod and go.sum to parent directory (here)
-    for file in ["go.mod", "go.sum"]:
-        src = project_root / file
-        if src.exists():
-            shutil.copy2(src, here / file)
-            print(f"Copied {file} to {here}")
-    
-    # Copy linksocks Go files to linksocks_go directory
-    linksocks_src = project_root / "linksocks"
-    if linksocks_src.exists():
-        for go_file in linksocks_src.glob("*.go"):
-            shutil.copy2(go_file, go_src_dir / go_file.name)
-            print(f"Copied {go_file.name} to linksocks_go/")
-    else:
-        raise FileNotFoundError("Cannot find linksocks source directory")
+    repo_sources = project_root / "linksocks"
+    if (project_root / "go.mod").exists() and (repo_sources / "_python.go").exists():
+        return repo_sources, project_root
+    embedded_sources = here / "linksocks_go"
+    if (here / "go.mod").exists() and (embedded_sources / "_python.go").exists():
+        return embedded_sources, here
+    raise RuntimeError("Cannot find Go source files; use a pre-built wheel or the source distribution.")
 
-    zone_src = project_root / "linksocks" / "zone"
-    if not zone_src.exists():
-        raise FileNotFoundError("Cannot find zone source directory")
-    zone_src_dir.mkdir(exist_ok=True)
-    for go_file in zone_src.glob("*.go"):
-        if not go_file.name.endswith("_test.go"):
-            shutil.copy2(go_file, zone_src_dir / go_file.name)
-    
-    print(f"Go sources prepared in {go_src_dir}")
-    return go_src_dir
 
 
 def prepare_ffi_go_sources() -> Path:
@@ -212,10 +174,10 @@ def has_minimum_go_version(version: Optional[tuple[int, int, int]]) -> bool:
         return False
     return version >= GO_MIN_VERSION
 
-def check_go_installation():
+def check_go_installation(env=None):
     """Check if Go is installed and meets the minimum required version."""
     try:
-        result = run_command(["go", "version"])
+        result = run_command(["go", "version"], env=env)
         print(f"Found Go: {result}")
         parsed_version = parse_go_version(result)
         if has_minimum_go_version(parsed_version):
@@ -337,192 +299,107 @@ def get_pip_invocation() -> list[str]:
         "Please ensure pip is installed for this Python interpreter."
     )
 
-def install_go():
-    """Download and install Go if not available."""
-    global _temp_go_dir
-    
-    if check_go_installation():
+@contextmanager
+def go_build_environment():
+    """Use an installed toolchain or a temporary isolated Go environment."""
+    env = os.environ.copy()
+    env["GOTOOLCHAIN"] = "local"
+    env["GOWORK"] = "off"
+
+    if check_go_installation(env):
+        yield env
         return
-    
-    print("Go not found, downloading and installing to temporary directory...")
-    
-    # Determine platform and architecture
+
+    print("Go not found or outdated, downloading a temporary toolchain...")
     system = platform.system().lower()
     machine = platform.machine().lower()
-    
-    # Map architecture names
     arch_map = {
-        'x86_64': 'amd64',
-        'amd64': 'amd64',
-        'i386': '386',
-        'i686': '386',
-        'arm64': 'arm64',
-        'aarch64': 'arm64',
+        "x86_64": "amd64",
+        "amd64": "amd64",
+        "i386": "386",
+        "i686": "386",
+        "arm64": "arm64",
+        "aarch64": "arm64",
     }
-    
-    arch = arch_map.get(machine, 'amd64')
-    go_version = GO_BOOTSTRAP_VERSION
-    
-    if system == "windows":
-        go_filename = f"go{go_version}.windows-{arch}.zip"
-    elif system == "darwin":
-        go_filename = f"go{go_version}.darwin-{arch}.tar.gz"
-    else:  # linux
-        go_filename = f"go{go_version}.linux-{arch}.tar.gz"
+    arch = arch_map.get(machine, "amd64")
+    version = GO_BOOTSTRAP_VERSION
+    extension = "zip" if system == "windows" else "tar.gz"
+    go_filename = f"go{version}.{system}-{arch}.{extension}"
     go_url = f"https://dl.google.com/go/{go_filename}"
-    
-    # Create temporary directory for Go installation (don't delete it yet)
-    _temp_go_dir = tempfile.mkdtemp(prefix="go_install_")
-    temp_dir_path = Path(_temp_go_dir)
-    
-    try:
-        go_archive = temp_dir_path / go_filename
-        download_file(go_url, go_archive)
-        
-        print(f"Installing Go to temporary directory: {temp_dir_path}")
-        
-        # Extract Go to temporary directory
-        if system == "windows":
-            with zipfile.ZipFile(go_archive, 'r') as zip_ref:
-                zip_ref.extractall(temp_dir_path)
-        else:
-            with tarfile.open(go_archive, 'r:gz') as tar_ref:
-                try:
-                    # Python 3.12+ supports the 'filter' argument; Python 3.14 defaults to filtering.
-                    # Use 'data' for safety and cross-version consistency; fall back if unsupported.
-                    tar_ref.extractall(temp_dir_path, filter='data')
-                except TypeError:
-                    tar_ref.extractall(temp_dir_path)
-        
-        # Go is extracted to temp_dir/go/
-        go_root = temp_dir_path / "go"
-        go_bin = go_root / "bin"
-        
-        # Update PATH
-        current_path = os.environ.get("PATH", "")
-        if str(go_bin) not in current_path:
-            os.environ["PATH"] = f"{go_bin}{os.pathsep}{current_path}"
-        
-        print(f"Updated PATH to include Go: {go_bin}")
-        
-        # Set GOROOT
-        os.environ["GOROOT"] = str(go_root)
-        
-        # Set GOPATH and GOMODCACHE to temporary locations
-        go_workspace = temp_dir_path / "go-workspace"
-        os.environ["GOPATH"] = str(go_workspace)
-        os.environ["GOMODCACHE"] = str(go_workspace / "pkg" / "mod")
-        
-        # Create directories if they don't exist
-        go_workspace.mkdir(exist_ok=True)
-        (go_workspace / "pkg" / "mod").mkdir(parents=True, exist_ok=True)
-        
-        print(f"Go installed successfully to temporary directory: {go_root}")
-        
-    except Exception as e:
-        # Clean up on error
-        if _temp_go_dir and Path(_temp_go_dir).exists():
-            shutil.rmtree(_temp_go_dir)
-            _temp_go_dir = None
-        raise e
 
-def cleanup_temp_go():
-    """Clean up temporary Go installation."""
-    global _temp_go_dir
-    if _temp_go_dir and Path(_temp_go_dir).exists():
-        print(f"Cleaning up temporary Go installation: {_temp_go_dir}")
-        try:
-            # Try to make files writable before deletion
-            import stat
-            for root, dirs, files in os.walk(_temp_go_dir):
-                for d in dirs:
-                    os.chmod(os.path.join(root, d), stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
-                for f in files:
-                    os.chmod(os.path.join(root, f), stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
-            shutil.rmtree(_temp_go_dir)
-            _temp_go_dir = None
-        except Exception as e:
-            print(f"Warning: Failed to clean up temporary Go installation: {e}")
-            _temp_go_dir = None
+    with tempfile.TemporaryDirectory(prefix="linksocks_go_install_") as tmpdir:
+        temp_dir = Path(tmpdir)
+        go_archive = temp_dir / go_filename
+        download_file(go_url, go_archive)
+        if system == "windows":
+            with zipfile.ZipFile(go_archive, "r") as archive:
+                archive.extractall(temp_dir)
+        else:
+            with tarfile.open(go_archive, "r:gz") as archive:
+                try:
+                    archive.extractall(temp_dir, filter="data")
+                except TypeError:
+                    archive.extractall(temp_dir)
+        go_archive.unlink()
+
+        go_root = temp_dir / "go"
+        workspace = temp_dir / "workspace"
+        env["PATH"] = str(go_root / "bin") + os.pathsep + env.get("PATH", "")
+        env["GOROOT"] = str(go_root)
+        env["GOPATH"] = str(workspace)
+        env["GOMODCACHE"] = str(workspace / "pkg" / "mod")
+        env["GOCACHE"] = str(temp_dir / "cache")
+        env["GOFLAGS"] = (env.get("GOFLAGS", "") + " -modcacherw").strip()
+        print(f"Using temporary Go toolchain: {go_root}")
+        yield env
+
+
+def ffi_library_name():
+    system = platform.system().lower()
+    if system == "windows":
+        return "linksocks_ffi.dll"
+    if system == "darwin":
+        return "liblinksocks_ffi.dylib"
+    return "liblinksocks_ffi.so"
+
 
 def ensure_python_bindings():
-    """Ensure the C-ABI FFI shared library is available, build if necessary."""
+    """Build the C-ABI FFI shared library for the current source and platform."""
     ffi_dir = here / "linksocks_ffi"
-    ffi_candidates = [
-        ffi_dir / "liblinksocks_ffi.so",
-        ffi_dir / "liblinksocks_ffi.dylib",
-        ffi_dir / "linksocks_ffi.dll",
-    ]
-
-    if any(p.exists() for p in ffi_candidates):
-        return
-
-    print("linksocks_ffi not built, building C-ABI shared library...")
-
-    # Determine availability of Go sources
-    local_go_src_dir = here / "linksocks_go"
-    local_go_mod = here / "go.mod"
-    have_local_sources = local_go_src_dir.exists() and (local_go_src_dir / "_python.go").exists() and local_go_mod.exists()
-    if not have_local_sources:
-        try:
-            project_root = here.parent.parent
-            if not (project_root / "go.mod").exists():
-                raise FileNotFoundError("Cannot find project root with go.mod file")
-        except Exception:
-            raise RuntimeError(
-                "Cannot find Go source files. "
-                "This package should be built from the linksocks source repository, "
-                "or you should use a pre-built wheel."
-            )
-
-    if not check_go_installation():
-        print("Go not found, attempting to install...")
-        try:
-            install_go()
-        except Exception as e:
-            print(f"Failed to install Go: {e}")
-            raise RuntimeError(
-                "Go is required to build linksocks from source. "
-                f"Please install Go {GO_MIN_VERSION_TEXT} from https://golang.org/dl/ or use a pre-built wheel."
-            )
+    go_src_dir, module_dir = go_source_layout()
 
     try:
         ffi_src_dir = prepare_ffi_go_sources()
-        env = os.environ.copy()
-        env["CGO_ENABLED"] = "1"
-        out_name = (
-            "liblinksocks_ffi.so"
-            if platform.system().lower() == "linux"
-            else ("liblinksocks_ffi.dylib" if platform.system().lower() == "darwin" else "linksocks_ffi.dll")
-        )
-        with tempfile.TemporaryDirectory(prefix="linksocks_ffi_build_") as tmpdir:
-            build_root = here
-            if have_local_sources:
-                build_root = Path(tmpdir)
-                for fname in ["go.mod", "go.sum"]:
-                    shutil.copy2(here / fname, build_root / fname)
-                shutil.copytree(local_go_src_dir, build_root / "linksocks")
-                shutil.copytree(here / "zone", build_root / "zone")
-                shutil.copytree(ffi_src_dir, build_root / "linksocks_go_ffi")
+        out_name = ffi_library_name()
+        with go_build_environment() as env, tempfile.TemporaryDirectory(prefix="linksocks_ffi_build_") as tmpdir:
+            env["CGO_ENABLED"] = "1"
+            build_root = Path(tmpdir)
+            for fname in ["go.mod", "go.sum"]:
+                shutil.copy2(module_dir / fname, build_root / fname)
+            shutil.copytree(go_src_dir, build_root / "linksocks")
+            shutil.copytree(ffi_src_dir, build_root / "linksocks_go_ffi")
             run_command(
                 [
                     "go",
                     "build",
                     "-buildmode=c-shared",
                     "-o",
-                    str(ffi_dir / out_name),
+                    str(build_root / out_name),
                     "./linksocks_go_ffi",
                 ],
                 cwd=build_root,
                 env=env,
             )
+            ffi_dir.mkdir(exist_ok=True)
+            shutil.copy2(build_root / out_name, ffi_dir / out_name)
+            header = Path(out_name).with_suffix(".h")
+            shutil.copy2(build_root / header, ffi_dir / header)
         print("Built linksocks_ffi shared library")
-        return
     except Exception as e:
         raise RuntimeError(
             f"Failed to build linksocks_ffi shared library: {e}\n"
-            f"Use a pre-built wheel, or ensure Go {GO_MIN_VERSION_TEXT} is installed."
-        )
+            f"Use a pre-built wheel, or ensure Go {GO_MIN_VERSION_TEXT} or newer is installed."
+        ) from e
 
 def test_bindings():
     """Test if the Python bindings work correctly."""
@@ -589,35 +466,25 @@ extras_require = {
 }
 
 class SdistWithGoSources(_sdist):
-    """Custom sdist that ensures Go sources (linksocks_go, zone, go.mod, go.sum) exist
-    before creating the source distribution, and cleans them afterwards.
-    """
+    """Include the Go module in the source distribution."""
 
-    def run(self):
-        go_src_dir = None
-        created_go_src = not (here / "linksocks_go").exists()
-        created_zone_src = not (here / "zone").exists()
-        created_files = [here / fname for fname in ["go.mod", "go.sum"] if not (here / fname).exists()]
-        try:
-            go_src_dir = prepare_go_sources()
-            super().run()
-        finally:
-            # Clean up generated Go sources and module files after sdist
-            try:
-                if created_go_src and go_src_dir and Path(go_src_dir).exists():
-                    shutil.rmtree(go_src_dir)
-                    print(f"Cleaned up {go_src_dir}")
-            except Exception as cleanup_err:
-                print(f"Warning: failed to remove {go_src_dir}: {cleanup_err}")
-            if created_zone_src and (here / "zone").exists():
-                shutil.rmtree(here / "zone")
-            for fpath in created_files:
-                try:
-                    if fpath.exists():
-                        fpath.unlink()
-                        print(f"Cleaned up {fpath}")
-                except Exception as cleanup_err:
-                    print(f"Warning: failed to remove {fpath}: {cleanup_err}")
+    def make_release_tree(self, base_dir, files):
+        super().make_release_tree(base_dir, files)
+        source, module_dir = go_source_layout()
+        release_dir = Path(base_dir)
+        for name in ("go.mod", "go.sum"):
+            target = release_dir / name
+            if target.exists():
+                target.unlink()
+            shutil.copy2(module_dir / name, target)
+        for go_file in source.rglob("*.go"):
+            if go_file.name.endswith("_test.go"):
+                continue
+            target = release_dir / "linksocks_go" / go_file.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target.unlink()
+            shutil.copy2(go_file, target)
 
 
 class BuildPyEnsureBindings(_build_py):
@@ -639,14 +506,6 @@ class BuildPyEnsureBindings(_build_py):
 
 class DevelopEnsureBindings(_develop):
     """Ensure bindings exist for editable installs (pip install -e .)."""
-
-    def run(self):
-        ensure_python_bindings()
-        super().run()
-
-
-class InstallEnsureBindings(_install):
-    """Ensure bindings exist for regular installs (pip install .)."""
 
     def run(self):
         ensure_python_bindings()
@@ -782,9 +641,9 @@ setup(
     # Package configuration
     packages=find_packages(include=["linksocks", "linksocks.*", "linksocks_ffi", "linksocks_ffi.*"]),
     package_data={
-        "linksocks_ffi": ["*.py", "*.so", "*.dll", "*.dylib", "*.h"],
+        "linksocks_ffi": [ffi_library_name(), Path(ffi_library_name()).with_suffix(".h").name],
     },
-    include_package_data=True,
+    include_package_data=False,
     
     # Dependencies
     install_requires=install_requires,
@@ -840,7 +699,7 @@ setup(
         "sdist": SdistWithGoSources,
         "build_py": BuildPyEnsureBindings,
         "develop": DevelopEnsureBindings,
-        "install": InstallEnsureBindings,
+
         **({"editable_wheel": EditableWheelEnsureBindings} if _editable_wheel is not None else {}),
         **({"bdist_wheel": BdistWheelFFI} if _bdist_wheel is not None else {}),
     },

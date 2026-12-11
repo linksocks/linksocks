@@ -97,23 +97,24 @@ type LinkSocksClient struct {
 	errors       chan error    // Channel for errors
 	closed       bool          // Flag to track if client has been closed
 
-	instanceID      uuid.UUID
-	relay           *Relay
-	log             zerolog.Logger
-	token           string
-	actualToken     string // Token assigned by the server when connecting anonymously
-	wsURL           string
-	reverse         bool
-	socksHost       string
-	socksPort       int
-	socksUsername   string
-	socksPassword   string
-	socksWaitServer bool
-	socksReady      chan struct{}
-	noEnvProxy      bool
-	echMode         string
-	echConfig       []byte
-	numPartners     int
+	instanceID            uuid.UUID
+	relay                 *Relay
+	log                   zerolog.Logger
+	token                 string
+	actualToken           string // Token assigned by the server when connecting anonymously
+	wsURL                 string
+	reverse               bool
+	socksHost             string
+	socksPort             int
+	socksUsername         string
+	socksPassword         string
+	socksWaitServer       bool
+	socksReady            chan struct{}
+	proxyHandshakeLimiter *proxyHandshakeLimiter
+	noEnvProxy            bool
+	echMode               string
+	echConfig             []byte
+	numPartners           int
 
 	// protocolVersion selects the protocol generation this client speaks:
 	// ProtocolVersionV2 (encrypted channels) or ProtocolVersionV1 (legacy
@@ -1304,6 +1305,7 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 			// a transiently zero version can never let this channel slip onto
 			// the plaintext relay writer.
 			w.latchSealedResume(remoteProtocolVersion)
+			w.latchPlaintextMigration(remoteProtocolVersion)
 			w.latchPeerCapabilities(remoteCapabilities)
 			if req.Resume {
 
@@ -1326,12 +1328,11 @@ func (c *LinkSocksClient) directQUICAgent(ctx context.Context) {
 				return fmt.Errorf("direct channel %s already exists", req.ChannelID)
 			}
 			channel.setRequest(req)
-			channel.enableMigration(protocolUsesPlaintextMigration(remoteProtocolVersion) ||
-				protocolUsesSealedResume(remoteProtocolVersion, req.Protocol))
+			channel.enableMigration(w.usesMigration(req.Protocol))
 			// Report this channel's direct binding to the relay. The relay
 			// cannot see the direct stream, and a later sealed resume must be
-			// routed to this machine, which holds the dialed connection. The
-			// send is best-effort: losing it only degrades resume routing.
+			// routed to this machine, which holds the dialed connection.
+			// The send is best-effort: losing it only degrades resume routing.
 			go func() {
 				bind := ChannelBindMessage{ChannelID: req.ChannelID, Protocol: req.Protocol, PeerSessionID: peerSessionID}
 				if err := newClientRelayWriter(c).WriteMessage(bind); err != nil {
@@ -3525,7 +3526,7 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 				c.log.Trace().Int("binary_type", int(m.BinaryType)).Msg("Dropped unknown binary message")
 
 			case DataMessage:
-				c.deliverDataMessageUntil(m, ctx.Done())
+				c.deliverDataMessageUntilWithTimeout(m, nil, sharedDispatcherBackpressureWait)
 
 			case ChannelBindMessage:
 				// The relay uses this message to establish the peer mapping.
@@ -3567,20 +3568,19 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 						_ = ws.WriteMessage(DisconnectMessage{ChannelID: m.ChannelID, Error: "protocol v2 requires an encrypted channel"})
 						continue
 					}
-					// Reuse the existing queue on resume so the channel's
-					// forwarding loop keeps draining the same buffer.
-					if _, ok := c.relay.messageQueues.Load(m.ChannelID); !ok {
-						msgChan := make(chan BaseMessage, 1000)
+					queue, ok := c.relay.messageQueues.Load(m.ChannelID)
+					if !ok {
+						msgChan := make(chan BaseMessage, channelMessageQueueSize)
 						c.relay.messageQueues.Store(m.ChannelID, msgChan)
-						c.relay.flushOrphanData(m.ChannelID, msgChan)
+						queue = msgChan
 					}
 					go func() {
 						if err := c.relay.HandleNetworkConnection(context.Background(), newClientRelayWriter(c), m); err != nil && !errors.Is(err, context.Canceled) {
 							c.log.Debug().Err(err).Msg("Error handling network connection")
 						}
 					}()
+					c.relay.flushOrphanData(m.ChannelID, queue.(chan BaseMessage))
 				}
-
 			case ConnectResponseMessage:
 				if c.relay.option.FastOpen {
 					if m.Success {
@@ -3589,17 +3589,25 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 						c.relay.disconnectChannel(m.ChannelID)
 					}
 				} else if queue, ok := c.relay.messageQueues.Load(m.ChannelID); ok {
-					// Non-blocking send for connect response
-					select {
-					case queue.(chan BaseMessage) <- m:
-					case <-time.After(2 * time.Second):
-						c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Timeout delivering connect response")
+					err := enqueueChannelMessageWithTimeout(queue.(chan BaseMessage), m, sharedDispatcherBackpressureWait, nil, c.relay.done)
+					if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+						c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Connect response queue remained full")
+						c.relay.terminateChannelBackpressure(m.ChannelID, err.Error())
 					}
 				}
 
 			case DisconnectMessage:
 				if m.CloseWrite {
-					if c.relay.secure != nil && c.relay.secure.deliverControl(m.ChannelID, m) {
+					if c.relay.secure != nil && c.relay.secure.has(m.ChannelID) {
+						_ = c.relay.secure.deliverControl(m.ChannelID, m)
+						continue
+					}
+					if queue, ok := c.relay.messageQueues.Load(m.ChannelID); ok {
+						err := enqueueChannelMessageWithTimeout(queue.(chan BaseMessage), m, sharedDispatcherBackpressureWait, nil, c.relay.done)
+						if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+							c.log.Warn().Str("channel_id", m.ChannelID.String()).Msg("Half-close queue remained full")
+							c.relay.terminateChannelBackpressure(m.ChannelID, err.Error())
+						}
 						continue
 					}
 					if !c.relay.deliverChannelControlUntil(m.ChannelID, m, ctx.Done()) {
@@ -3630,11 +3638,11 @@ func (c *LinkSocksClient) messageDispatcher(ctx context.Context, ws *WSConn) err
 
 			case ConnectorResponseMessage:
 				if queue, ok := c.relay.messageQueues.Load(m.ChannelID); ok {
-					// Non-blocking send for connector response
-					select {
-					case queue.(chan BaseMessage) <- m:
-					default:
-						c.log.Debug().Str("channel_id", m.ChannelID.String()).Msg("Connector response queue full")
+					if err := enqueueChannelMessageWithTimeout(queue.(chan BaseMessage), m, sharedDispatcherBackpressureWait, nil, c.relay.done); err != nil {
+						c.log.Warn().Err(err).Str("channel_id", m.ChannelID.String()).Msg("Failed to deliver connector management response")
+						if errors.Is(err, errChannelQueueBackpressure) || errors.Is(err, errChannelQueueUnavailable) {
+							c.relay.terminateChannelBackpressure(m.ChannelID, err.Error())
+						}
 					}
 				}
 
@@ -3727,18 +3735,18 @@ func (c *LinkSocksClient) handlePeerDisconnect(m DisconnectMessage) {
 // peer's sealed ConnectMessage has been decrypted. The session doubles as the
 // channel writer, so every byte the provider sends from here on is sealed.
 func (c *LinkSocksClient) handleSecureConnect(writer MessageWriter, m ConnectMessage) {
-	// Reuse the existing queue on resume so the channel's forwarding loop
-	// keeps draining the same buffer.
-	if _, ok := c.relay.messageQueues.Load(m.ChannelID); !ok {
-		msgChan := make(chan BaseMessage, 1000)
+	queue, ok := c.relay.messageQueues.Load(m.ChannelID)
+	if !ok {
+		msgChan := make(chan BaseMessage, channelMessageQueueSize)
 		c.relay.messageQueues.Store(m.ChannelID, msgChan)
-		c.relay.flushOrphanData(m.ChannelID, msgChan)
+		queue = msgChan
 	}
 	go func() {
 		if err := c.relay.HandleNetworkConnection(context.Background(), writer, m); err != nil && !errors.Is(err, context.Canceled) {
 			c.log.Debug().Err(err).Msg("Error handling secure network connection")
 		}
 	}()
+	c.relay.flushOrphanData(m.ChannelID, queue.(chan BaseMessage))
 }
 
 // heartbeatHandler maintains WebSocket connection with periodic pings
@@ -3776,6 +3784,10 @@ func (c *LinkSocksClient) runSocksServer(ctx context.Context) error {
 	if c.socksReady == nil {
 		c.socksReady = make(chan struct{})
 	}
+	if c.proxyHandshakeLimiter == nil {
+		c.proxyHandshakeLimiter = newProxyHandshakeLimiter(maxConcurrentProxyHandshakes)
+	}
+	limiter := c.proxyHandshakeLimiter
 	select {
 	case <-c.socksReady:
 	default:
@@ -3807,13 +3819,23 @@ func (c *LinkSocksClient) runSocksServer(ctx context.Context) error {
 			_ = conn.Close()
 			return nil
 		}
-		c.log.Debug().Str("remote_addr", conn.RemoteAddr().String()).Msg("Accepted local proxy connection")
-		go c.handleSocksRequest(ctx, conn)
+		release, acquired := limiter.tryAcquire()
+		if !acquired {
+			c.log.Warn().Int("limit", maxConcurrentProxyHandshakes).Msg("Local proxy handshake capacity reached")
+			_ = conn.Close()
+			continue
+		}
+		connCtx := withProxyHandshakeLease(ctx, release)
+		go func(conn net.Conn, requestCtx context.Context) {
+			defer releaseProxyHandshake(requestCtx)
+			c.handleSocksRequest(requestCtx, conn)
+		}(conn, connCtx)
 	}
 }
 
-// handleSocksRequest handles SOCKS5 client request
+// handleSocksRequest handles incoming local proxy connections.
 func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.Conn) {
+	defer releaseProxyHandshake(ctx)
 	defer socksConn.Close()
 	stopClose := context.AfterFunc(ctx, func() { _ = socksConn.Close() })
 	defer stopClose()
@@ -3825,16 +3847,13 @@ func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.
 		c.directMu.Unlock()
 		if refuse {
 			c.log.Warn().Msg("Direct-only failed, refusing local proxy request")
-			_ = c.relay.RefuseLocalProxyRequest(socksConn, 0x03)
+			_ = c.relay.refuseLocalProxyRequest(ctx, socksConn, 0x03)
 			return
 		}
 
-		// Direct-only mode must not silently fall back to relay.
-		// Wait briefly for the direct QUIC dataplane to become ready.
 		c.startDirectQUICAgent(ctx)
 		c.directQUICMu.Lock()
 		readyCh := c.directQUICReadyCh
-		plane := c.directQUICPlane
 		c.directQUICMu.Unlock()
 
 		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -3844,8 +3863,15 @@ func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.
 		for {
 			select {
 			case <-readyCh:
-				now := time.Now()
-				if plane == nil || !c.directIsUsable(now) || !c.directQUICIsActive() {
+				c.directQUICMu.Lock()
+				currentReadyCh := c.directQUICReadyCh
+				plane := c.directQUICPlane
+				c.directQUICMu.Unlock()
+				if currentReadyCh != readyCh || plane == nil {
+					readyCh = nil
+					continue
+				}
+				if !c.directIsUsable(time.Now()) || !c.directQUICIsActive() {
 					c.directMu.Lock()
 					c.directRefuseSocks = true
 					c.directMu.Unlock()
@@ -3854,7 +3880,7 @@ func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.
 						c.Close()
 						return
 					}
-					_ = c.relay.RefuseLocalProxyRequest(socksConn, 0x03)
+					_ = c.relay.refuseLocalProxyRequest(ctx, socksConn, 0x03)
 					return
 				}
 				w := newDirectQUICDialWriter(ctx, c, plane, "direct-quic")
@@ -3867,17 +3893,17 @@ func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.
 				}
 				return
 			case <-refuseTicker.C:
-				// A discovery failure that lands while we are waiting must not
-				// leave the request hanging until the 10s wait expires.
 				c.directMu.Lock()
 				refuseNow := c.directRefuseSocks
 				c.directMu.Unlock()
-				if !refuseNow {
-					continue
+				if refuseNow {
+					c.log.Warn().Msg("Direct-only failed, refusing local proxy request")
+					_ = c.relay.refuseLocalProxyRequest(ctx, socksConn, 0x03)
+					return
 				}
-				c.log.Warn().Msg("Direct-only failed, refusing local proxy request")
-				_ = c.relay.RefuseLocalProxyRequest(socksConn, 0x03)
-				return
+				c.directQUICMu.Lock()
+				readyCh = c.directQUICReadyCh
+				c.directQUICMu.Unlock()
 			case <-waitCtx.Done():
 				c.directMu.Lock()
 				c.directRefuseSocks = true
@@ -3887,13 +3913,12 @@ func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.
 					c.Close()
 					return
 				}
-				_ = c.relay.RefuseLocalProxyRequest(socksConn, 0x03)
+				_ = c.relay.refuseLocalProxyRequest(ctx, socksConn, 0x03)
 				return
 			}
 		}
 	}
 
-	// Prefer direct QUIC dataplane when enabled and ready.
 	if c.directMode != DirectModeRelayOnly {
 		c.startDirectQUICAgent(ctx)
 		c.directQUICMu.Lock()
@@ -3917,18 +3942,14 @@ func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.
 				return
 			}
 		default:
-			// Not ready; fall back to relay.
 		}
 	}
 
-	// Wait up to 10 seconds for a WebSocket connection, waking on (re)connect.
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 	for {
 		ws := c.getNextWebSocket()
 		if ws != nil {
-			// The relay writer picks the current link per write, so a channel
-			// surviving a link drop resumes on the reconnected link.
 			if err := c.relay.HandleLocalProxyRequest(ctx, newClientRelayWriter(c), socksConn, c.socksUsername, c.socksPassword); err != nil && !errors.Is(err, context.Canceled) {
 				if errors.Is(err, io.EOF) {
 					c.log.Debug().Err(err).Msg("Error handling local proxy request")
@@ -3939,20 +3960,17 @@ func (c *LinkSocksClient) handleSocksRequest(ctx context.Context, socksConn net.
 			return
 		}
 
-		// Subscribe to the next (re)connect signal.
 		connectedCh := c.ConnectedChan()
-
 		select {
 		case <-ctx.Done():
 			c.log.Debug().Msg("Context cancelled while waiting for WebSocket connection")
-			_ = c.relay.RefuseLocalProxyRequest(socksConn, 0x03)
+			_ = c.relay.refuseLocalProxyRequest(ctx, socksConn, 0x03)
 			return
 		case <-timer.C:
 			c.log.Warn().Msg("No valid websockets connection after waiting 10s, refusing local proxy request")
-			_ = c.relay.RefuseLocalProxyRequest(socksConn, 0x03)
+			_ = c.relay.refuseLocalProxyRequest(ctx, socksConn, 0x03)
 			return
 		case <-connectedCh:
-			// (Re)connected; re-check for a usable socket.
 		}
 	}
 }

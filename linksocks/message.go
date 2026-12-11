@@ -1114,6 +1114,9 @@ func validateBinaryMessageFields(msg BaseMessage) error {
 			return checkString("error", m.Error)
 		}
 	case DataMessage:
+		if len(m.Data) > MaxChannelDataSize {
+			return fmt.Errorf("data payload exceeds %d bytes", MaxChannelDataSize)
+		}
 		if m.Protocol == "udp" {
 			if err := checkString("address", m.Address); err != nil {
 				return err
@@ -1125,6 +1128,10 @@ func validateBinaryMessageFields(msg BaseMessage) error {
 				return err
 			}
 			return checkPort("target port", m.TargetPort)
+		}
+	case SealedMessage:
+		if len(m.Data) > maxSealedChannelFrameSize {
+			return fmt.Errorf("sealed channel payload exceeds %d bytes", maxSealedChannelFrameSize)
 		}
 	case DisconnectMessage:
 		return checkString("error", m.Error)
@@ -1324,26 +1331,33 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 		if uint64(dataLen) > uint64(len(payload)-22) {
 			return nil, fmt.Errorf("invalid data message length")
 		}
+		if dataLen > maxChannelFrameSize {
+			return nil, fmt.Errorf("encoded data payload exceeds %d bytes", maxChannelFrameSize)
+		}
+		if compression == DataCompressionNone && dataLen > MaxChannelDataSize {
+			return nil, fmt.Errorf("data payload exceeds %d bytes", MaxChannelDataSize)
+		}
+		if compression != DataCompressionNone && compression != DataCompressionGzip {
+			return nil, fmt.Errorf("unsupported data compression: %d", compression)
+		}
 
 		rawData := payload[22 : 22+dataLen]
 		var decompressedData []byte
 		if compression == DataCompressionGzip {
-			r, err := gzip.NewReader(bytes.NewReader(rawData))
+			reader, err := gzip.NewReader(bytes.NewReader(rawData))
 			if err != nil {
 				return nil, fmt.Errorf("gzip reader creation failed: %w", err)
 			}
-			// Bound decompressed output: a small compressed payload must not
-			// balloon past the message read limit.
-			decompressedData, err = io.ReadAll(io.LimitReader(r, int64(MaxWebSocketMessageSize)+1))
+			decompressedData, err = io.ReadAll(io.LimitReader(reader, int64(MaxChannelDataSize)+1))
 			if err != nil {
-				_ = r.Close()
+				_ = reader.Close()
 				return nil, fmt.Errorf("gzip decompression failed: %w", err)
 			}
-			if err := r.Close(); err != nil {
+			if err := reader.Close(); err != nil {
 				return nil, fmt.Errorf("gzip close failed: %w", err)
 			}
-			if len(decompressedData) > int(MaxWebSocketMessageSize) {
-				return nil, fmt.Errorf("gzip decompression exceeded size limit of %d bytes", MaxWebSocketMessageSize)
+			if len(decompressedData) > int(MaxChannelDataSize) {
+				return nil, fmt.Errorf("gzip decompression exceeded size limit of %d bytes", MaxChannelDataSize)
 			}
 		} else {
 			decompressedData = rawData
@@ -1356,7 +1370,7 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 				return nil, fmt.Errorf("invalid udp data message")
 			}
 			addrLen := int(rest[0])
-			if len(rest) < 1+addrLen+2+1 { // +1 for TargetAddrLen
+			if len(rest) < 1+addrLen+2+1 {
 				return nil, fmt.Errorf("invalid udp data message length")
 			}
 			msg.Address = string(rest[1 : 1+addrLen])
@@ -1601,6 +1615,9 @@ func parseMessageBody(msgType byte, payload []byte) (BaseMessage, error) {
 		dataLen := uint32(payload[16])<<24 | uint32(payload[17])<<16 | uint32(payload[18])<<8 | uint32(payload[19])
 		if uint64(dataLen) > uint64(len(payload)-20) {
 			return nil, fmt.Errorf("invalid sealed message length")
+		}
+		if dataLen > maxSealedChannelFrameSize {
+			return nil, fmt.Errorf("sealed channel payload exceeds %d bytes", maxSealedChannelFrameSize)
 		}
 		return SealedMessage{ChannelID: channelID, Data: payload[20 : 20+dataLen]}, nil
 

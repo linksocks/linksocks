@@ -44,6 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
       - name: Set Up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
         with:
@@ -81,6 +86,51 @@ jobs:
       - name: Run Pytest
         working-directory: _bindings/python
         run: pytest -v -n auto
+
+      - name: Start tmate session (manual, on failure)
+        if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.enable_tmate }}
+        uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
+
+  gopy_tests:
+    name: Tests gopy Python SDK (3.11)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Test release workflow safeguards
+        run: |
+          python -m pip install pyyaml
+          python .github/tests/test_release_workflows.py
+
+      - name: Build gopy wheel from source distribution
+        working-directory: _bindings/python_gopy
+        run: |
+          python -m pip install build
+          python -m build --outdir "$RUNNER_TEMP/gopy-dist"
+
+      - name: Install and test gopy wheel
+        run: |
+          wheel=$(find "$RUNNER_TEMP/gopy-dist" -name '*.whl' -print -quit)
+          test -n "$wheel"
+          python -m pip install "${wheel}[dev]"
+          mkdir -p "$RUNNER_TEMP/gopy-tests"
+          cp -r _bindings/python_gopy/tests "$RUNNER_TEMP/gopy-tests/"
+          cp _bindings/python_gopy/pytest.ini "$RUNNER_TEMP/gopy-tests/"
+          cd "$RUNNER_TEMP/gopy-tests"
+          python -m pytest -v -n auto
 
       - name: Start tmate session (manual, on failure)
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.enable_tmate }}
@@ -126,6 +176,7 @@ jobs:
         with:
           name: wheels-linux-x64
           path: ./wheelhouse_manylinux/*.whl
+          if-no-files-found: error
 
       - name: Start tmate session (manual, on failure)
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.enable_tmate }}
@@ -175,6 +226,7 @@ jobs:
         with:
           name: wheels-linux-arm64
           path: ./wheelhouse_manylinux/*.whl
+          if-no-files-found: error
 
       - name: Start tmate session (manual, on failure)
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.enable_tmate }}
@@ -189,6 +241,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
 
       - name: Set Up Python
         uses: actions/setup-python@v5
@@ -206,6 +263,7 @@ jobs:
         with:
           name: wheels-windows-amd64
           path: ./wheelhouse/*.whl
+          if-no-files-found: error
 
       - name: Start tmate session (manual, on failure)
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.enable_tmate }}
@@ -241,6 +299,7 @@ jobs:
         with:
           name: source-dist
           path: ./dist/*.tar.gz
+          if-no-files-found: error
 
       - name: Start tmate session (manual, on failure)
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.enable_tmate }}
@@ -267,6 +326,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -283,6 +347,7 @@ jobs:
         with:
           name: wheels-macos-${{ matrix.arch }}
           path: ./wheelhouse/*.whl
+          if-no-files-found: error
 
       - name: Start tmate session (manual, on failure)
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.enable_tmate }}

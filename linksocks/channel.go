@@ -35,28 +35,35 @@ type logicalChannel struct {
 	id       uuid.UUID
 	protocol string
 
-	mu          sync.Mutex
-	writeMu     sync.Mutex
-	receiveMu   sync.Mutex
-	path        channelPath
-	writer      MessageWriter
-	fallback    MessageWriter
-	request     ConnectMessage
-	resumeOwner bool
-	migration   bool
-	sequence    uint64
-	received    uint64
-	pending     map[uint64]DataMessage
-	closed      bool
+	mu               sync.Mutex
+	writeMu          sync.Mutex
+	pendingReserveMu sync.Mutex
+	receiveMu        sync.Mutex
+	path             channelPath
+	writer           MessageWriter
+	fallback         MessageWriter
+	request          ConnectMessage
+	resumeOwner      bool
+	migration        bool
+	sequence         uint64
+	received         uint64
+	pending          map[uint64]DataMessage
+	pendingBytes     int
+	pendingSpace     chan struct{}
+	closed           bool
 	// writerGen counts writer switches, flushedGen records the generation the
 	// pending buffer was last replayed for. A write that finds the writer
 	// changed replays pending data before sending anything new, so data left
 	// behind by the switch is never overtaken by data sent after it: the peer
 	// drops out-of-order sequences.
-	writerGen  uint64
-	flushedGen uint64
+	writerGen            uint64
+	flushedGen           uint64
+	flushedSequence      uint64
+	acknowledgedSequence uint64
+
 	// resumeFn re-establishes the channel on the relay after its transport
-	// failed. Only the entry side sets it; the peer waits for that resume.
+	// failed. Only the entry side sets it; the peer waits for the entry side's
+	// resume.
 	resumeFn func() error
 	// resumeWait is closed when the writer changes or the channel closes, so a
 	// failed write can wait for the peer's resume instead of failing the
@@ -74,7 +81,10 @@ type logicalChannel struct {
 const channelResumeGrace = 10 * time.Second
 
 func newLogicalChannel(id uuid.UUID, protocol string, writer MessageWriter, fallback MessageWriter, path channelPath) *logicalChannel {
-	return &logicalChannel{id: id, protocol: protocol, writer: writer, fallback: fallback, path: path, pending: make(map[uint64]DataMessage)}
+	return &logicalChannel{
+		id: id, protocol: protocol, writer: writer, fallback: fallback, path: path,
+		pending: make(map[uint64]DataMessage), pendingSpace: make(chan struct{}),
+	}
 }
 
 func (c *logicalChannel) WriteMessage(msg BaseMessage) error {
@@ -82,44 +92,153 @@ func (c *logicalChannel) WriteMessage(msg BaseMessage) error {
 		return errors.New("logical channel: nil message")
 	}
 
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	prepared, w, migration, err := c.prepareWrite(msg)
+	prepared, w, migration, reserved, err := c.prepareWrite(msg)
 	if err != nil {
 		return err
 	}
+	if reserved {
+		defer c.pendingReserveMu.Unlock()
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	if w == nil {
 		return errors.New("logical channel: no active writer")
 	}
-	// Data left behind by a writer switch goes first, so the peer's sequencer
-	// never sees a gap and never has to guess which stream is authoritative.
-	if err := c.flushPending(migration); err != nil {
-		return c.recoverWrite(w, prepared, migration, err)
+	_, isAck := prepared.(ChannelDataAckMessage)
+	if !isAck {
+		if err := c.flushPending(migration); err != nil {
+			return c.recoverWrite(w, prepared, migration, err)
+		}
+	}
+	if data, ok := prepared.(DataMessage); ok && migration && c.wasFlushedOrAcknowledged(data.Sequence) {
+		c.resume()
+		return nil
 	}
 	if err := w.WriteMessage(prepared); err != nil {
-		if _, isControl := prepared.(ChannelMigrateMessage); isControl {
+		if _, isControl := prepared.(ChannelMigrateMessage); isControl || isAck {
 			return err
 		}
 		return c.recoverWrite(w, prepared, migration, err)
 	}
-	if err := c.flushPending(migration); err != nil {
-		return c.recoverWrite(c.currentWriter(), prepared, migration, err)
+	if !isAck {
+		if err := c.flushPending(migration); err != nil {
+			return c.recoverWrite(c.currentWriter(), prepared, migration, err)
+		}
 	}
 	c.resume()
 	return nil
 }
 
-// prepareWrite sequences data messages when migration is enabled and returns
-// the message along with the writer it must go to.
-func (c *logicalChannel) prepareWrite(msg BaseMessage) (BaseMessage, MessageWriter, bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return nil, nil, false, errors.New("logical channel: closed")
+// prepareWrite reserves channel write order. Data writers wait for replay
+// capacity without holding either channel lock, allowing acknowledgements and
+// transport switches to make progress while the pending window is full.
+func (c *logicalChannel) prepareWrite(msg BaseMessage) (BaseMessage, MessageWriter, bool, bool, error) {
+	data, isData := msg.(DataMessage)
+	if !isData {
+		_, isAck := msg.(ChannelDataAckMessage)
+		if !isAck {
+			c.pendingReserveMu.Lock()
+		}
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			if !isAck {
+				c.pendingReserveMu.Unlock()
+			}
+			return nil, nil, false, false, errors.New("logical channel: closed")
+		}
+		if c.writer == nil {
+			migration := c.migration
+			c.mu.Unlock()
+			if !isAck {
+				c.pendingReserveMu.Unlock()
+			}
+			return nil, nil, migration, false, errors.New("logical channel: no active writer")
+		}
+		writer, migration := c.writer, c.migration
+		c.mu.Unlock()
+		return msg, writer, migration, !isAck, nil
 	}
-	migration := c.migration
-	if data, ok := msg.(DataMessage); ok && migration {
+	if len(data.Data) > MaxChannelDataSize {
+		return nil, nil, false, false, fmt.Errorf("channel payload exceeds %d bytes", MaxChannelDataSize)
+	}
+
+	timeout := channelQueueBackpressureTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, nil, false, false, errors.New("logical channel: closed")
+		}
+		if c.writer == nil {
+			migration := c.migration
+			c.mu.Unlock()
+			return nil, nil, migration, false, errors.New("logical channel: no active writer")
+		}
+		if c.migration && (len(c.pending) >= maxPendingReplayMessages ||
+			len(data.Data) > maxPendingReplayBytes-c.pendingBytes) {
+			wait := c.pendingSpace
+			if wait == nil {
+				wait = make(chan struct{})
+				c.pendingSpace = wait
+			}
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-timer.C:
+				return nil, nil, true, false, fmt.Errorf(
+					"%w: pending data exceeded %d bytes or %d messages",
+					errChannelPendingBackpressure, maxPendingReplayBytes, maxPendingReplayMessages,
+				)
+			}
+		}
+		c.mu.Unlock()
+
+		c.pendingReserveMu.Lock()
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			c.pendingReserveMu.Unlock()
+			return nil, nil, false, false, errors.New("logical channel: closed")
+		}
+		if c.writer == nil {
+			migration := c.migration
+			c.mu.Unlock()
+			c.pendingReserveMu.Unlock()
+			return nil, nil, migration, false, errors.New("logical channel: no active writer")
+		}
+		if c.migration && (len(c.pending) >= maxPendingReplayMessages ||
+			len(data.Data) > maxPendingReplayBytes-c.pendingBytes) {
+			wait := c.pendingSpace
+			if wait == nil {
+				wait = make(chan struct{})
+				c.pendingSpace = wait
+			}
+			c.mu.Unlock()
+			c.pendingReserveMu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-timer.C:
+				return nil, nil, true, false, fmt.Errorf(
+					"%w: pending data exceeded %d bytes or %d messages",
+					errChannelPendingBackpressure, maxPendingReplayBytes, maxPendingReplayMessages,
+				)
+			}
+		}
+		if !c.migration {
+			writer := c.writer
+			c.mu.Unlock()
+			return msg, writer, false, true, nil
+		}
 		if data.ChannelID == uuid.Nil {
 			data.ChannelID = c.id
 		}
@@ -127,9 +246,11 @@ func (c *logicalChannel) prepareWrite(msg BaseMessage) (BaseMessage, MessageWrit
 		data.Sequence = c.sequence
 		data.Data = bytes.Clone(data.Data)
 		c.pending[data.Sequence] = data
-		msg = data
+		c.pendingBytes += len(data.Data)
+		writer := c.writer
+		c.mu.Unlock()
+		return data, writer, true, true, nil
 	}
-	return msg, c.writer, migration, nil
 }
 
 // flushPending replays unacknowledged data when the writer changed since the
@@ -300,6 +421,7 @@ func (c *logicalChannel) Switch(writer MessageWriter, path channelPath) error {
 	c.writer = writer
 	c.path = path
 	c.writerGen++
+	c.flushedSequence = 0
 	c.wakeResumeWaitersLocked()
 	return nil
 }
@@ -350,6 +472,9 @@ func (c *logicalChannel) closeIfGeneration(generation uint64) bool {
 	if !c.closed {
 		c.closed = true
 		c.writer = nil
+		c.pending = make(map[uint64]DataMessage)
+		c.pendingBytes = 0
+		c.signalPendingSpaceLocked()
 		c.wakeResumeWaitersLocked()
 	}
 	return true
@@ -360,6 +485,8 @@ func (c *logicalChannel) switchToFallback(reason string) error {
 }
 
 func (c *logicalChannel) switchToFallbackForWriter(expected MessageWriter, reason string) error {
+	c.pendingReserveMu.Lock()
+	defer c.pendingReserveMu.Unlock()
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return c.switchToFallbackLocked(expected, reason)
@@ -386,6 +513,7 @@ func (c *logicalChannel) switchToFallbackLocked(expected MessageWriter, reason s
 	c.writer = c.fallback
 	c.path = channelPathRelay
 	c.writerGen++
+	c.flushedSequence = 0
 	c.wakeResumeWaitersLocked()
 	fallback := c.fallback
 	migration := c.migration
@@ -451,8 +579,22 @@ func (c *logicalChannel) markResumeOwner() {
 
 func (c *logicalChannel) enableMigration(enabled bool) {
 	c.mu.Lock()
-	c.migration = enabled
+	if c.migration != enabled {
+		c.migration = enabled
+		c.signalPendingSpaceLocked()
+	}
 	c.mu.Unlock()
+}
+
+func (c *logicalChannel) signalPendingSpaceLocked() {
+	if c.pendingSpace != nil {
+		close(c.pendingSpace)
+	}
+	if c.closed {
+		c.pendingSpace = nil
+	} else {
+		c.pendingSpace = make(chan struct{})
+	}
 }
 
 func (c *logicalChannel) migrationEnabled() bool {
@@ -482,6 +624,8 @@ func (c *logicalChannel) switchToRelay() error {
 }
 
 func (c *logicalChannel) switchToRelayFromWriter(expected MessageWriter) (bool, error) {
+	c.pendingReserveMu.Lock()
+	defer c.pendingReserveMu.Unlock()
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.mu.Lock()
@@ -506,6 +650,7 @@ func (c *logicalChannel) switchToRelayFromWriter(expected MessageWriter) (bool, 
 	c.writer = fallback
 	c.path = channelPathRelay
 	c.writerGen++
+	c.flushedSequence = 0
 	c.wakeResumeWaitersLocked()
 	c.mu.Unlock()
 
@@ -560,11 +705,31 @@ func (c *logicalChannel) isDuplicate(sequence uint64) bool {
 	c.mu.Unlock()
 	return duplicate
 }
-
 func (c *logicalChannel) acknowledge(sequence uint64) {
 	c.mu.Lock()
-	delete(c.pending, sequence)
+	if msg, ok := c.pending[sequence]; ok {
+		delete(c.pending, sequence)
+		c.pendingBytes -= len(msg.Data)
+		if c.pendingBytes < 0 {
+			c.pendingBytes = 0
+		}
+		if sequence > c.acknowledgedSequence {
+			c.acknowledgedSequence = sequence
+		}
+		c.signalPendingSpaceLocked()
+	}
 	c.mu.Unlock()
+}
+
+func (c *logicalChannel) wasFlushedOrAcknowledged(sequence uint64) bool {
+	if sequence == 0 {
+		return false
+	}
+	c.mu.Lock()
+	done := c.acknowledgedSequence >= sequence ||
+		(c.flushedGen == c.writerGen && c.flushedSequence >= sequence)
+	c.mu.Unlock()
+	return done
 }
 
 func (c *logicalChannel) pendingMessages() []DataMessage {
@@ -609,14 +774,21 @@ func (c *logicalChannel) replayPendingLocked() error {
 		return errors.New("logical channel: no active writer")
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Sequence < result[j].Sequence })
+	var lastSequence uint64
 	for _, msg := range result {
 		if err := w.WriteMessage(msg); err != nil {
 			return err
+		}
+		if msg.Sequence > lastSequence {
+			lastSequence = msg.Sequence
 		}
 	}
 	c.mu.Lock()
 	if c.writerGen == gen {
 		c.flushedGen = gen
+		if lastSequence > c.flushedSequence {
+			c.flushedSequence = lastSequence
+		}
 	}
 	c.mu.Unlock()
 	return nil
@@ -660,6 +832,12 @@ func (c *logicalChannel) Close() {
 	c.mu.Lock()
 	c.closed = true
 	c.writer = nil
+	c.pending = make(map[uint64]DataMessage)
+	c.pendingBytes = 0
+	if c.pendingSpace != nil {
+		close(c.pendingSpace)
+		c.pendingSpace = nil
+	}
 	c.wakeResumeWaitersLocked()
 	c.mu.Unlock()
 }
